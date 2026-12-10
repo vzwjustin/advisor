@@ -58,7 +58,7 @@ After edits, reinstall with `cargo install --path . --force`.
 
 ```bash
 # Install a tagged release without cloning (needs Rust + git)
-cargo install --git https://github.com/vzwjustin/advisor --tag v0.8.7
+cargo install --git https://github.com/vzwjustin/advisor --tag v0.9.0
 
 # Run without installing
 cargo run -- version

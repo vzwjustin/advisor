@@ -1,14 +1,9 @@
-//! Port of `advisor/_version.py` version resolution.
+//! Version resolution.
 //!
-//! The Rust binary's authoritative version is its compile-time crate version
-//! (`CARGO_PKG_VERSION`), which is kept in lockstep with `pyproject.toml` via
-//! the release process. This mirrors the *result* of Python's
-//! `resolve_version()` for an installed package; the local-pyproject-override
-//! branch is a source-checkout convenience that the compiled binary does not
-//! need.
+//! The binary's version is its compile-time crate version
+//! (`CARGO_PKG_VERSION`), set in `Cargo.toml` and tagged as `vX.Y.Z` at release.
 
-/// Return the advisor version string. Mirrors the effective result of Python
-/// `resolve_version()`.
+/// Return the advisor version string.
 pub fn resolve_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
