@@ -19,7 +19,7 @@ static REF_ALLOWED: LazyLock<Regex> =
 
 /// Run `git <args>` in `cwd`, returning non-empty stdout lines. Mirrors `_run_git`.
 fn run_git(cwd: &Path, args: &[&str]) -> Result<Vec<String>, String> {
-    let stdout = run_git_bytes(cwd, args, &[])?;
+    let stdout = run_git_bytes(cwd, args, &Overrides::default())?;
     let stdout = String::from_utf8_lossy(&stdout);
     Ok(stdout
         .lines()
@@ -32,8 +32,8 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<Vec<String>, String> {
 /// entries as raw bytes. Without `-z`, git quotes non-ASCII names
 /// (`"caf\303\251.py"`), which never match a file on disk.
 fn run_git_z(cwd: &Path, args: &[&str]) -> Result<Vec<Vec<u8>>, String> {
-    let env = filter_override_env(cwd)?;
-    let stdout = run_git_bytes(cwd, args, &env)?;
+    let overrides = filter_overrides(cwd)?;
+    let stdout = run_git_bytes(cwd, args, &overrides)?;
     Ok(stdout
         .split(|b| *b == 0)
         .filter(|e| !e.is_empty())
@@ -42,8 +42,11 @@ fn run_git_z(cwd: &Path, args: &[&str]) -> Result<Vec<Vec<u8>>, String> {
 }
 
 /// Repo-local config and `.gitattributes` come from the (untrusted) checkout
-/// under review. Every call disables `core.fsmonitor` and hooks; the diff calls
-/// also blank every configured filter command (see [`filter_override_env`]).
+/// under review. Every call disables `core.fsmonitor` and hooks and never lazily
+/// fetches (`GIT_NO_LAZY_FETCH`); the diff calls also blank every configured
+/// filter command (see [`filter_overrides`]) and turn rename detection off,
+/// which would otherwise fetch missing blobs from a partial clone's promisor
+/// remote (a command the repo can name via `remote.*.url`, `core.sshCommand`...).
 const GIT_HARDENING_ARGS: [&str; 4] = [
     "-c",
     "core.fsmonitor=false",
@@ -51,20 +54,47 @@ const GIT_HARDENING_ARGS: [&str; 4] = [
     "core.hooksPath=/dev/null",
 ];
 
-fn git_command(args: &[&str]) -> Command {
+/// Extra `-c` arguments and environment for one git invocation.
+#[derive(Default)]
+struct Overrides {
+    c_args: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+}
+
+fn git_command(args: &[&str], overrides: &Overrides) -> Command {
     let mut cmd = Command::new("git");
-    cmd.args(GIT_HARDENING_ARGS).args(args);
+    cmd.args(GIT_HARDENING_ARGS)
+        .args(&overrides.c_args)
+        .args(args)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .envs(overrides.env.iter().map(|(k, v)| (k, v)));
     cmd
 }
 
-/// Env that disables every `filter.<driver>.clean` / `.process` command (and
-/// `.required`, so a blanked LFS-style filter is not a fatal error): comparing
-/// against the working tree hashes racily-clean files through the clean filter,
-/// i.e. runs a command the repo names. `GIT_CONFIG_KEY_n` is used instead of
-/// `-c` because `-c` cannot override a driver whose name contains `=`. Needs
-/// git >= 2.31; older git ignores it. Reading the config runs nothing.
-fn filter_override_env(cwd: &Path) -> Result<Vec<(OsString, OsString)>, String> {
-    let names = run_git_bytes(cwd, &["config", "--list", "--name-only", "-z"], &[])?;
+fn os_from_bytes(bytes: &[u8]) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::ffi::OsStr::from_bytes(bytes).to_os_string()
+    }
+    // shortcut: a non-UTF-8 driver name is mangled on Windows; fine for UTF-8 configs.
+    #[cfg(not(unix))]
+    {
+        OsString::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+/// Overrides that disable every `filter.<driver>.clean` / `.process` command
+/// (and `.required`, so a blanked LFS-style filter is not a fatal error):
+/// comparing against the working tree hashes racily-clean files through the
+/// clean filter, i.e. runs a command the repo names. Reading the config runs
+/// nothing.
+fn filter_overrides(cwd: &Path) -> Result<Overrides, String> {
+    let names = run_git_bytes(
+        cwd,
+        &["config", "--list", "--name-only", "-z"],
+        &Overrides::default(),
+    )?;
     let keys: Vec<&[u8]> = names
         .split(|b| *b == 0)
         .filter(|k| {
@@ -74,36 +104,52 @@ fn filter_override_env(cwd: &Path) -> Result<Vec<(OsString, OsString)>, String> 
                     .any(|suffix| k.ends_with(suffix))
         })
         .collect();
-    if keys.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut env = vec![("GIT_CONFIG_COUNT".into(), keys.len().to_string().into())];
-    for (i, key) in keys.into_iter().enumerate() {
-        #[cfg(unix)]
-        use std::os::unix::ffi::OsStrExt as _;
+    Ok(build_overrides(
+        &keys,
+        std::env::var("GIT_CONFIG_COUNT").ok().as_deref(),
+    ))
+}
+
+/// `-c key=value` works on every git, but splits at the first `=`, so a driver
+/// whose name contains `=` goes through `GIT_CONFIG_KEY_n` (git >= 2.31)
+/// instead, appended after any entries the caller already exports.
+fn build_overrides(keys: &[&[u8]], existing_count: Option<&str>) -> Overrides {
+    let mut overrides = Overrides::default();
+    let start = existing_count
+        .and_then(|c| c.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut n = start;
+    for key in keys {
         let value = if key.ends_with(b".required") {
             "false"
         } else {
             ""
         };
-        #[cfg(unix)]
-        let key = std::ffi::OsStr::from_bytes(key).to_os_string();
-        // shortcut: a non-UTF-8 driver name is mangled on Windows; fine for UTF-8 configs.
-        #[cfg(not(unix))]
-        let key = OsString::from(String::from_utf8_lossy(key).into_owned());
-        env.push((format!("GIT_CONFIG_KEY_{i}").into(), key));
-        env.push((format!("GIT_CONFIG_VALUE_{i}").into(), value.into()));
+        if key.contains(&b'=') {
+            overrides
+                .env
+                .push((format!("GIT_CONFIG_KEY_{n}").into(), os_from_bytes(key)));
+            overrides
+                .env
+                .push((format!("GIT_CONFIG_VALUE_{n}").into(), value.into()));
+            n += 1;
+        } else {
+            let mut arg = os_from_bytes(key);
+            arg.push("=");
+            arg.push(value);
+            overrides.c_args.extend(["-c".into(), arg]);
+        }
     }
-    Ok(env)
+    if n > start {
+        overrides
+            .env
+            .push(("GIT_CONFIG_COUNT".into(), n.to_string().into()));
+    }
+    overrides
 }
 
-fn run_git_bytes(
-    cwd: &Path,
-    args: &[&str],
-    env: &[(OsString, OsString)],
-) -> Result<Vec<u8>, String> {
-    let mut child = match git_command(args)
-        .envs(env.iter().map(|(k, v)| (k, v)))
+fn run_git_bytes(cwd: &Path, args: &[&str], overrides: &Overrides) -> Result<Vec<u8>, String> {
+    let mut child = match git_command(args, overrides)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -249,6 +295,7 @@ pub fn files_staged(target: &Path) -> Result<Vec<String>, String> {
             "diff",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-renames",
             "--name-only",
             "-z",
             "--cached",
@@ -268,6 +315,7 @@ pub fn files_branch(target: &Path, base_ref: &str) -> Result<Vec<String>, String
             "diff",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-renames",
             "--name-only",
             "-z",
             &spec,
@@ -380,7 +428,7 @@ mod hardening_tests {
 
     #[test]
     fn git_runs_with_repo_config_hardening() {
-        let cmd = git_command(&["diff", "--name-only"]);
+        let cmd = git_command(&["diff", "--name-only"], &Overrides::default());
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -438,6 +486,102 @@ mod hardening_tests {
         let since = files_since(&repo, "HEAD~1").unwrap();
         assert_eq!(since.len(), 1, "{since:?}");
         assert!(!marker.exists(), "repo-local core.fsmonitor was executed");
+    }
+
+    #[test]
+    fn build_overrides_appends_after_existing_config_env() {
+        let keys: [&[u8]; 3] = [
+            b"filter.evil.clean",
+            b"filter.we=ird.process",
+            b"filter.evil.required",
+        ];
+        let o = build_overrides(&keys, Some("2"));
+        let c: Vec<_> = o.c_args.iter().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(
+            c,
+            [
+                "-c",
+                "filter.evil.clean=",
+                "-c",
+                "filter.evil.required=false"
+            ]
+        );
+        let env: Vec<(String, String)> = o
+            .env
+            .iter()
+            .map(|(k, v)| (k.to_string_lossy().into(), v.to_string_lossy().into()))
+            .collect();
+        assert_eq!(
+            env,
+            [
+                ("GIT_CONFIG_KEY_2".into(), "filter.we=ird.process".into()),
+                ("GIT_CONFIG_VALUE_2".into(), "".into()),
+                ("GIT_CONFIG_COUNT".into(), "3".into()),
+            ]
+        );
+        // Garbage counts are treated as 0; no `=` driver leaves the environment alone.
+        let o = build_overrides(&keys, Some("junk"));
+        assert_eq!(o.env[0].0, "GIT_CONFIG_KEY_0");
+        assert_eq!(o.env[2], ("GIT_CONFIG_COUNT".into(), "1".into()));
+        assert!(build_overrides(&keys[..1], Some("4")).env.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_clone_rename_detection_does_not_run_promisor_commands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let clone = tmp.path().join("clone");
+        std::fs::create_dir_all(&src).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&src, &["init", "-q", "-b", "main", "."]);
+        git(&src, &["config", "uploadpack.allowFilter", "true"]);
+        let body: String = (1..=60).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(src.join("a.py"), &body).unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-q", "-m", "one"]);
+        let base = git(&src, &["rev-parse", "HEAD"]);
+        // An inexact rename: detecting it needs the old blob, absent from the clone.
+        git(&src, &["rm", "-q", "a.py"]);
+        std::fs::write(src.join("b.py"), format!("{body}extra\n")).unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-q", "-m", "two"]);
+        let url = format!("file://{}", src.display());
+        git(
+            tmp.path(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "clone",
+                "-q",
+                "--filter=blob:none",
+                &url,
+                "clone",
+            ],
+        );
+        let marker = tmp.path().join("marker");
+        git(&clone, &["config", "protocol.ext.allow", "always"]);
+        let ext = format!("ext::sh -c touch% {}", marker.display());
+        git(&clone, &["config", "remote.origin.url", &ext]);
+
+        let branch = files_branch(&clone, &base).unwrap();
+        assert!(branch.iter().any(|p| p.ends_with("b.py")), "{branch:?}");
+        assert!(
+            !marker.exists(),
+            "rename detection fetched from the promisor remote"
+        );
     }
 
     #[cfg(unix)]

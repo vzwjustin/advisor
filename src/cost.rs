@@ -686,7 +686,7 @@ mod pricing_overflow_tests {
         let path = tmp.path().join("huge.py");
         std::fs::File::create(&path)
             .unwrap()
-            .set_len(1 << 42) // sparse 4 TiB
+            .set_len(MAX_FILE_BYTES * 2) // just over the clamp
             .unwrap();
         let p = path.to_string_lossy().into_owned();
         assert_eq!(
