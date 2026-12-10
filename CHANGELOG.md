@@ -48,8 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the Python installer had and the Rust port dropped:
   - Temp files are created with `O_CREAT | O_EXCL | O_NOFOLLOW`, so a planted
     file or symlink can't redirect the write.
-  - Installed files are always `0644` (set with fchmod, so the umask can't
-    change it), and the file and directory are fsynced.
+  - Installed files are `0644`, set with fchmod so the umask can't change it.
+    On a filesystem that refuses chmod, the create mode (`0644` minus the
+    umask) applies, never an owner-only `0600`. The file and directory are
+    fsynced.
   - Default install paths (`~/.claude/CLAUDE.md`, the skill files, the Codex
     skill) are refused if a symlinked directory resolves outside `$HOME`.
     Dotfiles links that stay inside `$HOME` still work.

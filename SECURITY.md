@@ -48,7 +48,9 @@ cache) goes through `atomic_write` in `src/install.rs`, which:
    the write fail instead of redirecting it.
 3. **fsyncs the temp file, sets it to `0644`, then renames it** over the
    target. A reader never sees a partial file, and the mode is set with
-   fchmod, so a restrictive or permissive umask does not change it.
+   fchmod, so the umask does not change it. On a filesystem that refuses
+   chmod (FAT, some container mounts), the file keeps the create mode,
+   `0644` minus the umask.
    Failed writes remove the temp file. The directory is fsynced after the
    rename (best effort).
 

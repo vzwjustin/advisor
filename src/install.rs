@@ -245,8 +245,9 @@ fn reject_symlinked_parents(dir: &Path) -> Result<(), std::io::Error> {
 /// - Creates the temp file with `O_CREAT | O_EXCL` (and `O_NOFOLLOW` on Unix),
 ///   so a file or symlink planted at the temp name makes the write fail
 ///   instead of redirecting it.
-/// - Sets the file to [`INSTALLED_FILE_MODE`] before the rename (best effort:
-///   some filesystems refuse chmod).
+/// - Creates the temp file with [`INSTALLED_FILE_MODE`], then fchmods it to
+///   exactly that mode before the rename. If the filesystem refuses chmod, the
+///   file keeps `0644 & !umask`.
 /// - Removes the temp file if any step before the rename fails.
 fn atomic_write(
     target: &Path,
@@ -286,7 +287,10 @@ fn atomic_write(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+        // Create with the final mode, so a refused fchmod below still leaves
+        // `0644 & !umask`, never an owner-only file.
+        opts.custom_flags(libc::O_NOFOLLOW)
+            .mode(INSTALLED_FILE_MODE);
     }
     let mut fh = opts.open(&tmp)?;
 
@@ -296,6 +300,8 @@ fn atomic_write(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            // Exact mode regardless of umask. Best effort: FAT and some
+            // container mounts refuse chmod; the create mode above applies then.
             let _ = fh.set_permissions(std::fs::Permissions::from_mode(INSTALLED_FILE_MODE));
         }
         drop(fh);
