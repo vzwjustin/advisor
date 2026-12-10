@@ -7,9 +7,9 @@
 
 /// Default pricing in **cents per million tokens**: `(input, output)` per
 /// family. Mirrors `DEFAULT_PRICING_CENTS_PER_MTOK`.
-pub const OPUS_CENTS_PER_MTOK: (i64, i64) = (1500, 7500);
-pub const SONNET_CENTS_PER_MTOK: (i64, i64) = (300, 1500);
-pub const HAIKU_CENTS_PER_MTOK: (i64, i64) = (25, 125);
+pub const OPUS_CENTS_PER_MTOK: (i64, i64) = (400, 2000);
+pub const SONNET_CENTS_PER_MTOK: (i64, i64) = (200, 1000);
+pub const HAIKU_CENTS_PER_MTOK: (i64, i64) = (10, 50);
 
 /// Fixed token overheads used by the estimator.
 pub const ADVISOR_SYSTEM_TOKENS: i64 = 4_500;
@@ -21,18 +21,20 @@ pub const PER_MESSAGE_OVERHEAD_TOKENS: i64 = 300;
 pub const CHARS_PER_TOKEN: f64 = 3.5;
 
 /// Pricing snapshot date `PRICING_AS_OF` (year, month, day).
-pub const PRICING_AS_OF: (i32, u32, u32) = (2026, 5, 22);
+pub const PRICING_AS_OF: (i32, u32, u32) = (2026, 11, 3);
 
 /// Days after which the bundled default pricing is considered stale.
 pub const PRICING_STALE_DAYS: i64 = 180;
 
 /// Return the canonical family (`opus`, `sonnet`, `haiku`) for a model name,
 /// substring-matched case-insensitively. Unknown names fall back to `sonnet`.
+/// Fable and Mythos ids are priced on the `opus` tier (the most expensive
+/// bundled family), so estimates for them are a lower bound.
 /// Mirrors Python `_family_of` (minus the one-shot stderr warning, which the
 /// caller path will reintroduce when the estimator is ported).
 pub fn family_of(model: &str) -> &'static str {
     let m = model.to_lowercase();
-    if m.contains("opus") {
+    if m.contains("opus") || m.contains("fable") || m.contains("mythos") {
         "opus"
     } else if m.contains("sonnet") {
         "sonnet"
@@ -448,18 +450,20 @@ mod tests {
     #[test]
     fn family_resolution() {
         assert_eq!(family_of("claude-opus-4-7"), "opus");
-        assert_eq!(family_of("claude-sonnet-4-6"), "sonnet");
-        assert_eq!(family_of("claude-haiku-4-5"), "haiku");
+        assert_eq!(family_of("claude-sonnet-5-5"), "sonnet");
+        assert_eq!(family_of("claude-haiku-5-5"), "haiku");
         assert_eq!(family_of("gpt-4"), "sonnet"); // unknown -> sonnet fallback
         assert_eq!(family_of("OPUS"), "opus"); // case-insensitive
+        assert_eq!(family_of("cc/claude-fable-5-2"), "opus");
+        assert_eq!(family_of("claude-mythos-5-2"), "opus");
     }
 
     #[test]
     fn pricing_table() {
-        assert_eq!(default_pricing_for("opus"), (1500, 7500));
-        assert_eq!(default_pricing_for("sonnet"), (300, 1500));
-        assert_eq!(default_pricing_for("haiku"), (25, 125));
-        assert_eq!(default_pricing_for("unknown"), (300, 1500));
+        assert_eq!(default_pricing_for("opus"), (400, 2000));
+        assert_eq!(default_pricing_for("sonnet"), (200, 1000));
+        assert_eq!(default_pricing_for("haiku"), (10, 50));
+        assert_eq!(default_pricing_for("unknown"), (200, 1000));
     }
 
     fn golden() -> serde_json::Value {
@@ -481,11 +485,11 @@ mod tests {
         let est = estimate_cost(
             &tasks,
             None,
-            "cc/claude-opus-4-8",
-            "cc/claude-sonnet-4-6",
+            "cc/claude-opus-5-5",
+            "cc/claude-sonnet-5-5",
             2,
             Some(5),
-            "claude-haiku-4-5",
+            "claude-haiku-5-5",
             0,
             None,
             None,
@@ -513,7 +517,7 @@ mod tests {
             "haiku",
             3,
             Some(5),
-            "claude-haiku-4-5",
+            "claude-haiku-5-5",
             0,
             None,
             None,

@@ -71,7 +71,7 @@ SendMessage({ to: "advisor", summary: "Begin.", message: "Begin." })
 
 Use bare `opus` / `sonnet` / `haiku` on `Agent({ model: ... })` so the
 advisor inherits your `/model` session default (option 1 or `cc/claude-*`
-option 2). Pinning `claude-opus-4-8` without the `cc/` prefix your picker
+option 2). Pinning `claude-opus-5-5` without the `cc/` prefix your picker
 shows is a common spawn mismatch.
 
 **First idle after Step 5 is OK only when Begin was in the same turn.**
@@ -99,8 +99,8 @@ default_team_config(
     max_runners: int | None = None,   # None → env ADVISOR_MAX_RUNNERS or 5
     min_priority: int = 3,
     context: str = "",          # ← user's request goes HERE (not 'user_request')
-    advisor_model: str = "cc/claude-opus-4-8",
-    runner_model: str = "cc/claude-sonnet-4-6",
+    advisor_model: str = "cc/claude-opus-5-5",
+    runner_model: str = "cc/claude-sonnet-5-5",
     # Common optional kwargs — see `advisor plan --help` for the full list
     preset: str | None = None,        # e.g. "python-web", "node-api"
     test_command: str = "",           # e.g. "pytest -q" — re-dispatch on failure
@@ -201,9 +201,9 @@ resolve and will wedge the run.
 
 **Model IDs from `/model`:** Prefer bare `opus` / `sonnet` / `haiku` so
 agents inherit your session default (option 1). To pin, copy the exact
-custom slug from your picker — e.g. `cc/claude-opus-4-8` (option 2),
-`cc/claude-sonnet-4-6`, `cc/claude-haiku-4-5-20251001`. Never use
-`claude-opus-4.8` (dot) or `opus-4-8` (mid-form). Bare `claude-opus-4-8`
+custom slug from your picker — e.g. `cc/claude-opus-5-5` (option 2),
+`cc/claude-sonnet-5-5`, `cc/claude-haiku-5-5`. Never use
+`claude-opus-5.5` (dot) or `opus-5-5` (mid-form). Bare `claude-opus-5-5`
 (without `cc/`) often fails spawn when your picker shows `cc/…` slugs.
 
 **First idle after spawn is OK only when Begin was in the same turn.**
@@ -363,7 +363,7 @@ worse than a force-deleted team.
 Typical log line:
 
 ```
-[STREAM] CLAUDE | claude-opus-4-8 | ~6000ms | disconnect: ResponseAborted
+[STREAM] CLAUDE | claude-opus-5-5 | ~6000ms | disconnect: ResponseAborted
 ```
 
 This is a **stream abort**, not a wrong-model error. Common causes:
@@ -401,7 +401,7 @@ Three checkpoints, three event kinds:
    meaningful context.
 
    ```bash
-   advisor live record --kind run_start      --data '{"target":"<absolute path>","user_goal":"<short goal>","advisor_model":"cc/claude-opus-4-8","runner_model":"cc/claude-sonnet-4-6"}'      <target> || true
+   advisor live record --kind run_start      --data '{"target":"<absolute path>","user_goal":"<short goal>","advisor_model":"cc/claude-opus-5-5","runner_model":"cc/claude-sonnet-5-5"}'      <target> || true
    ```
 
 2. **`report_relay`** — every time a runner report arrives in your

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Default models** are now `cc/claude-opus-5-5` (advisor), `cc/claude-sonnet-5-5`
+  (coders), and `cc/claude-haiku-5-5` (explorers) — were Opus 4.8 / Sonnet 4.6 /
+  Haiku 4.5. Previous-generation IDs remain valid when pinned.
+- **Bundled pricing** updated to Opus 5.5 / Sonnet 5.5 / Haiku 5.5 rates
+  (cents per MTok: opus 400/2000, sonnet 200/1000, haiku 10/50), as of 2026-11-03.
+  Fable and Mythos model IDs are now estimated on the opus tier instead of
+  falling back to sonnet.
+- **Model-ID validation** accepts `claude-mythos-*` IDs.
+- **Dependencies**: `ureq` 2 → 3, `sha1` 0.10 → 0.11, lockfile refreshed to the
+  latest semver-compatible releases.
+
 ## [0.8.7] - 2026-06-14
 
 Opus 4.8 / orchestration hardening, CLI robustness, and PR #1 parity fixes.

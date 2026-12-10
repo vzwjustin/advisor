@@ -809,11 +809,12 @@ pub fn codex_cli_available() -> bool {
 
 pub fn fetch_url_limited(url: &str, timeout_secs: u64, limit_bytes: u64) -> Option<Vec<u8>> {
     use std::io::Read;
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(timeout_secs))
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(timeout_secs)))
         .build();
+    let agent = ureq::Agent::new_with_config(config);
     let response = agent.get(url).call().ok()?;
-    let reader = response.into_reader();
+    let reader = response.into_body().into_reader();
     let mut buf = Vec::new();
     reader.take(limit_bytes).read_to_end(&mut buf).ok()?;
     Some(buf)

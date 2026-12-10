@@ -16,17 +16,17 @@ pub const KNOWN_MODEL_SHORTCUTS: [&str; 3] = ["opus", "sonnet", "haiku"];
 /// Hard ceiling on the runner pool size (`POOL_SIZE_CEILING`).
 pub const POOL_SIZE_CEILING: i64 = 20;
 
-/// Claude Code custom-model prefix from `/model` (e.g. `cc/claude-opus-4-8`).
+/// Claude Code custom-model prefix from `/model` (e.g. `cc/claude-opus-5-5`).
 pub const CLAUDE_CODE_MODEL_PREFIX: &str = "cc/";
 
 /// Default advisor (Opus) model id for Claude Code spawn.
-pub const DEFAULT_ADVISOR_MODEL: &str = "cc/claude-opus-4-8";
+pub const DEFAULT_ADVISOR_MODEL: &str = "cc/claude-opus-5-5";
 
 /// Default runner (Sonnet) model id for Claude Code spawn.
-pub const DEFAULT_RUNNER_MODEL: &str = "cc/claude-sonnet-4-6";
+pub const DEFAULT_RUNNER_MODEL: &str = "cc/claude-sonnet-5-5";
 
 /// Default explorer (Haiku) model id for Claude Code spawn.
-pub const DEFAULT_EXPLORER_MODEL: &str = "cc/claude-haiku-4-5-20251001";
+pub const DEFAULT_EXPLORER_MODEL: &str = "cc/claude-haiku-5-5";
 
 /// Default per-explorer output character ceiling.
 pub const DEFAULT_EXPLORER_OUTPUT_CHAR_CEILING: i64 = 40_000;
@@ -35,10 +35,10 @@ pub const DEFAULT_EXPLORER_OUTPUT_CHAR_CEILING: i64 = 40_000;
 pub const DEFAULT_EXPLORER_FILE_READ_CEILING: i64 = 40;
 
 // Long-form model id matcher: API ids, Claude Code `cc/` custom models, Cursor
-// thinking suffixes, and `claude-fable-N`.
+// thinking suffixes, and `claude-fable-N` / `claude-mythos-N`.
 static LONG_FORM_MODEL_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"^(?:cc/)?(?:Codex|claude)-(?:fable|opus|sonnet|haiku)-\d+(?:[.-]\d+){0,3}(?:-\d{8})?(?:-(?:thinking-(?:high|medium|low|xhigh)(?:-fast)?|fast))?$",
+        r"^(?:cc/)?(?:Codex|claude)-(?:fable|mythos|opus|sonnet|haiku)-\d+(?:[.-]\d+){0,3}(?:-\d{8})?(?:-(?:thinking-(?:high|medium|low|xhigh)(?:-fast)?|fast))?$",
     )
     .expect("model-id regex is a valid compile-time constant")
 });
@@ -50,8 +50,8 @@ static MID_FORM_MODEL_RE: Lazy<Regex> = Lazy::new(|| {
 
 /// Fix common model typos before spawn. Returns `(normalized, warning_if_changed)`.
 ///
-/// Claude Code rejects mid-form strings like `opus-4-8` and API 404s on dotted
-/// ids like `claude-opus-4.8`. Harnesses may also use thinking suffixes.
+/// Claude Code rejects mid-form strings like `opus-5-5` and API 404s on dotted
+/// ids like `claude-opus-5.5`. Harnesses may also use thinking suffixes.
 pub fn normalize_model_id(name: &str) -> (String, Option<String>) {
     let trimmed = name.trim();
     if let Some(caps) = MID_FORM_MODEL_RE.captures(trimmed) {
@@ -503,10 +503,16 @@ mod tests {
     fn known_model_matrix() {
         assert!(is_known_model("opus"));
         assert!(is_known_model("claude-opus-4-7"));
-        assert!(is_known_model("claude-opus-4-8"));
-        assert!(is_known_model("cc/claude-opus-4-8"));
+        assert!(is_known_model("claude-opus-5-5"));
+        assert!(is_known_model("cc/claude-opus-5-5"));
         assert!(is_known_model("cc/claude-fable-5"));
+        assert!(is_known_model("claude-fable-5-2"));
+        assert!(is_known_model("claude-mythos-5-2"));
+        assert!(is_known_model("claude-sonnet-5-5"));
+        // Previous-generation ids stay valid for users who pin them.
+        assert!(is_known_model("claude-opus-4-8"));
         assert!(is_known_model("cc/claude-haiku-4-5-20251001"));
+        assert!(is_known_model("cc/claude-haiku-5-5"));
         assert!(is_known_model("claude-opus-4-8-thinking-high"));
         assert!(is_known_model("claude-opus-4-8-thinking-high-fast"));
         assert!(!is_known_model("opus-4-5"));
@@ -517,26 +523,26 @@ mod tests {
 
     #[test]
     fn normalize_model_id_fixes_mid_form_and_dots() {
-        assert_eq!(normalize_model_id("opus-4-8").0, "cc/claude-opus-4-8");
+        assert_eq!(normalize_model_id("opus-5-5").0, "cc/claude-opus-5-5");
         assert_eq!(
-            normalize_model_id("claude-opus-4.8").0,
-            "cc/claude-opus-4-8"
+            normalize_model_id("claude-opus-5.5").0,
+            "cc/claude-opus-5-5"
         );
         assert_eq!(
-            normalize_model_id("claude-opus-4-8").0,
-            "cc/claude-opus-4-8"
+            normalize_model_id("claude-opus-5-5").0,
+            "cc/claude-opus-5-5"
         );
         assert_eq!(normalize_model_id("opus").0, "opus");
-        assert!(normalize_model_id("opus-4-8").1.is_some());
+        assert!(normalize_model_id("opus-5-5").1.is_some());
     }
 
     #[test]
     fn default_team_config_normalizes_mid_form_advisor_model() {
         let mut input = TeamConfigInput::new("/t");
-        input.advisor_model = "opus-4-8".to_string();
+        input.advisor_model = "opus-5-5".to_string();
         input.warn_unknown_model = false;
         let cfg = default_team_config(input);
-        assert_eq!(cfg.advisor_model, "cc/claude-opus-4-8");
+        assert_eq!(cfg.advisor_model, "cc/claude-opus-5-5");
     }
 
     #[test]
