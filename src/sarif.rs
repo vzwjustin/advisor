@@ -264,6 +264,19 @@ fn sarif_canonical(path: &Path) -> Option<std::path::PathBuf> {
     Some(plain.unwrap_or(c))
 }
 
+/// `path` with `.`/`..` collapsed lexically; `None` when that leaves it
+/// non-absolute (Windows `C:/..` collapses to `.`), so it is never resolved
+/// against the current directory.
+fn normalized_absolute(path: &str) -> Option<std::path::PathBuf> {
+    let lexical = if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    };
+    let norm = std::path::PathBuf::from(crate::fs::posix_normpath(&lexical));
+    norm.is_absolute().then_some(norm)
+}
+
 /// Resolve a finding path to POSIX-relative under the target root. `roots` are
 /// the spellings of the root to try (lexical absolute, then symlink-resolved).
 /// `Ok(None)` means an absolute path that is not under any of them. Mirrors
@@ -279,12 +292,9 @@ fn resolve_relative(path: &str, roots: &[std::path::PathBuf]) -> Result<Option<S
     if p.is_absolute() {
         // Collapse `.`/`..` first: `/repo/src/../lib.rs` stays inside the root,
         // `/repo/../etc/x` lands outside it (Ok(None)).
-        let lexical = if cfg!(windows) {
-            path.replace('\\', "/")
-        } else {
-            path.to_string()
+        let Some(norm) = normalized_absolute(path) else {
+            return Ok(None);
         };
-        let norm = std::path::PathBuf::from(crate::fs::posix_normpath(&lexical));
         // The finding may spell the root through a symlink (or the root may be
         // given as one), so also try the path's real location.
         let real = sarif_canonical(&norm);
@@ -361,20 +371,26 @@ pub fn findings_to_sarif(
         }
         // An absolute path outside the root must not abort the whole document, nor
         // leak into an uploaded SARIF: the result is kept (so the gate still sees
-        // its severity) but without `locations`.
-        let quoted = match resolve_relative(&file_path, &roots)? {
-            Some(rel) => Some(url_quote(&rel)),
+        // its severity) with only the basename as its location, because Code
+        // Scanning rejects an upload that has a result without one.
+        let (quoted, in_root) = match resolve_relative(&file_path, &roots)? {
+            Some(rel) => (url_quote(&rel), true),
             None => {
                 eprintln!(
-                    "warning: sarif: file_path {file_path:?} is outside target_dir {}; emitting the result without a location",
+                    "warning: sarif: file_path {file_path:?} is outside target_dir {}; emitting only its basename as the location",
                     roots[0].display()
                 );
-                None
+                let base = file_path
+                    .rsplit(['/', '\\'])
+                    .find(|s| !s.is_empty() && *s != "." && *s != "..")
+                    .unwrap_or("unknown");
+                (url_quote(base), false)
             }
         };
 
         let mut region = Map::new();
-        if let Some(l) = line {
+        // No region for an out-of-root result: its line belongs to a file we do not describe.
+        if let Some(l) = line.filter(|_| in_root) {
             let start_line = l.clamp(1, SARIF_INT_MAX);
             region.insert("startLine".into(), json!(start_line));
             if let Some(e) = end_line {
@@ -391,25 +407,25 @@ pub fn findings_to_sarif(
             }
         }
 
-        let locations = quoted.as_ref().map(|uri| {
-            let mut physical = Map::new();
-            physical.insert(
-                "artifactLocation".into(),
-                json!({"uri": uri, "uriBaseId": "%SRCROOT%"}),
-            );
-            if !region.is_empty() {
-                physical.insert("region".into(), Value::Object(region));
-            }
-            json!([{"physicalLocation": Value::Object(physical)}])
-        });
+        let mut physical = Map::new();
+        physical.insert(
+            "artifactLocation".into(),
+            json!({"uri": quoted, "uriBaseId": "%SRCROOT%"}),
+        );
+        if !region.is_empty() {
+            physical.insert("region".into(), Value::Object(region));
+        }
 
         let line_tok = match line {
             None => "?".to_string(),
             Some(l) => l.to_string(),
         };
-        let fingerprint_path = quoted
-            .clone()
-            .unwrap_or_else(|| file_path.replace('\\', "/"));
+        // Out-of-root: hash the full path so distinct files with one basename stay distinct.
+        let fingerprint_path = if in_root {
+            quoted.clone()
+        } else {
+            file_path.replace('\\', "/")
+        };
         let mut hasher = Sha1::new();
         hasher.update(format!("{rule_id}|{fingerprint_path}|{line_tok}").as_bytes());
         let digest = hasher.finalize();
@@ -436,9 +452,10 @@ pub fn findings_to_sarif(
             "message".into(),
             json!({"text": strip_controls(if f.description.is_empty() { "advisor finding" } else { &f.description }, true)}),
         );
-        if let Some(locations) = locations {
-            result.insert("locations".into(), locations);
-        }
+        result.insert(
+            "locations".into(),
+            json!([{"physicalLocation": Value::Object(physical)}]),
+        );
         result.insert(
             "partialFingerprints".into(),
             json!({"primaryLocationLineHash": fingerprint}),
@@ -777,11 +794,22 @@ mod tests {
         assert_eq!(uri(0)["uri"], "src/a.rs");
         assert_eq!(uri(0)["uriBaseId"], "%SRCROOT%");
         assert_eq!(uri(1)["uri"], "src/a.rs");
-        // Outside path: the result is kept (the gate still sees it) but its absolute
-        // path is not written into the uploadable document.
+        // Outside path: the result is kept (the gate still sees it) with a minimal
+        // location (Code Scanning needs one): the basename only, no region, and
+        // none of the absolute path's parent directories.
         assert_eq!(res[2]["properties"]["severity"], "LOW");
-        assert!(res[2].get("locations").is_none());
-        assert!(!doc.to_string().contains("definitely"));
+        assert_eq!(uri(2)["uri"], "root.rs");
+        assert_eq!(uri(2)["uriBaseId"], "%SRCROOT%");
+        assert!(
+            res[2]["locations"][0]["physicalLocation"]
+                .get("region")
+                .is_none()
+        );
+        let text = doc.to_string();
+        assert!(
+            !text.contains("definitely") && !text.contains("under"),
+            "{text}"
+        );
         // `..` that stays inside the root is normalised, not rejected.
         let real_root = real.canonicalize().unwrap();
         let inside = format!("{}/src/../src/a.rs:7", real_root.display());
@@ -789,11 +817,36 @@ mod tests {
         let loc = &doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
         assert_eq!(loc["artifactLocation"]["uri"], "src/a.rs");
         assert_eq!(loc["region"]["startLine"], 7);
-        // `..` that climbs out of the root takes the outside-path route (no abort, no location).
+        // `..` that climbs out of the root takes the outside-path route (no abort, basename only).
         let escape = format!("{}/../../etc/passwd", real_root.display());
         let doc = findings_to_sarif(&[f(&escape)], "t", &link, "advisor").unwrap();
-        assert!(doc["runs"][0]["results"][0].get("locations").is_none());
-        assert!(!doc.to_string().contains("passwd"));
+        let loc = &doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
+        assert_eq!(loc["artifactLocation"]["uri"], "passwd");
+        assert!(!doc.to_string().contains("etc/passwd"));
+    }
+
+    #[test]
+    fn normalized_absolute_collapses_dots_and_never_returns_a_relative_path() {
+        use std::path::PathBuf;
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                normalized_absolute("/repo/src/../lib.rs"),
+                Some(PathBuf::from("/repo/lib.rs"))
+            );
+            assert_eq!(normalized_absolute("/repo/../.."), Some(PathBuf::from("/")));
+        }
+        // Windows: collapsing past the drive leaves a relative path, which must
+        // not be resolved against the current directory.
+        #[cfg(windows)]
+        {
+            assert_eq!(normalized_absolute("C:/repo/../../x"), None);
+            assert_eq!(normalized_absolute("C:\\.."), None);
+            assert_eq!(
+                normalized_absolute("C:\\repo\\src\\..\\a.rs"),
+                Some(PathBuf::from("C:/repo/a.rs"))
+            );
+        }
     }
 
     #[test]
