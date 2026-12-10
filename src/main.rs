@@ -1651,8 +1651,9 @@ fn read_findings_input(from_file: Option<&str>) -> Result<Option<String>, String
 /// `None` = unrecognised input: empty or truncated text, NDJSON, a bare finding
 /// object, JSON with no findings array, an array none of whose entries is a
 /// usable finding, markdown with no findings. `Some(vec![])` is an explicit
-/// clean run (`[]`, `{"findings": []}`). Of the two object keys the first
-/// non-empty array wins, so a `null` or empty key never shadows real findings.
+/// clean run (`[]`, `{"findings": []}`). A `null` or empty key never shadows
+/// real findings under the other key; two non-empty lists, or a present key that
+/// is not an array, are unrecognised.
 fn parse_findings_input(text: &str) -> Option<Vec<Finding>> {
     let stripped = text.trim().trim_start_matches('\u{FEFF}');
     if stripped.starts_with('{') || stripped.starts_with('[') {
@@ -1660,15 +1661,22 @@ fn parse_findings_input(text: &str) -> Option<Vec<Finding>> {
             let raw: &[serde_json::Value] = match &doc {
                 serde_json::Value::Array(a) => a,
                 serde_json::Value::Object(o) => {
-                    let arrays: Vec<&Vec<serde_json::Value>> = ["findings_in_batch", "findings"]
-                        .iter()
-                        .filter_map(|k| o.get(*k)?.as_array())
-                        .collect();
-                    arrays
-                        .iter()
-                        .find(|a| !a.is_empty())
-                        .or(arrays.first())
-                        .copied()?
+                    let mut arrays: Vec<&Vec<serde_json::Value>> = Vec::new();
+                    for k in ["findings_in_batch", "findings"] {
+                        match o.get(k) {
+                            None | Some(serde_json::Value::Null) => {}
+                            Some(serde_json::Value::Array(a)) => arrays.push(a),
+                            // A present key of the wrong type is not a clean run.
+                            Some(_) => return None,
+                        }
+                    }
+                    let mut non_empty = arrays.iter().copied().filter(|a| !a.is_empty());
+                    match (non_empty.next(), non_empty.next()) {
+                        // Two competing non-empty lists: refuse rather than drop one.
+                        (Some(_), Some(_)) => return None,
+                        (Some(a), None) => a,
+                        (None, _) => arrays.first().copied()?,
+                    }
                 }
                 _ => return None,
             };
@@ -1791,13 +1799,19 @@ mod findings_input_tests {
             )),
             Some(1)
         );
-        // Both non-empty: findings_in_batch wins.
+        // Both non-empty: ambiguous, refused rather than silently dropping one list.
         assert_eq!(
             count(&format!(
                 "{{\"findings_in_batch\": {arr}, \"findings\": [{ONE}, {ONE}]}}"
             )),
-            Some(1)
+            None
         );
+        // A present, non-null, non-array key is not an explicit clean run.
+        assert_eq!(
+            count("{\"findings_in_batch\": {\"x\": 1}, \"findings\": []}"),
+            None
+        );
+        assert_eq!(count("{\"findings_in_batch\": [], \"findings\": 5}"), None);
         // null first key + empty second is an explicit clean run.
         assert_eq!(
             count("{\"findings_in_batch\": null, \"findings\": []}"),
@@ -2100,11 +2114,24 @@ fn cmd_sarif_gate(file: &str, fail_on: Option<String>) -> ExitCode {
         );
         return ExitCode::from(2);
     };
-    // Capped read: a hostile/huge file must not be pulled into memory whole.
-    let doc = advisor::fs::read_text_capped(Path::new(file), STDIN_LIMIT as u64)
+    // Capped read (cap + 1 to detect overflow) through a plain open, so symlinks,
+    // /dev/stdin and process substitution still work for this CLI-supplied path.
+    let doc = std::fs::File::open(file)
+        .and_then(|f| {
+            let mut buf = Vec::new();
+            f.take((STDIN_LIMIT + 1) as u64).read_to_end(&mut buf)?;
+            Ok(buf)
+        })
         .map_err(|e| e.to_string())
+        .and_then(|buf| {
+            if buf.len() > STDIN_LIMIT {
+                return Err(format!("exceeds {STDIN_LIMIT}-byte cap; refusing to load"));
+            }
+            String::from_utf8(buf).map_err(|_| "invalid UTF-8".to_string())
+        })
         .and_then(|text| {
-            serde_json::from_str::<serde_json::Value>(&text).map_err(|e| e.to_string())
+            serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{FEFF}'))
+                .map_err(|e| e.to_string())
         });
     let doc = match doc {
         Ok(doc) => doc,
@@ -2162,6 +2189,26 @@ mod sarif_gate_cmd_tests {
         assert_eq!(
             cmd_sarif_gate(p.to_str().unwrap(), Some("high".into())),
             ExitCode::from(2)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_reads_a_symlinked_sarif_artifact_and_strips_a_bom() {
+        let dir = std::env::temp_dir().join(format!("advisor_gate_link_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.sarif");
+        let link = dir.join("link.sarif");
+        std::fs::write(
+            &real,
+            "\u{FEFF}{\"runs\":[{\"results\":[{\"properties\":{\"severity\":\"HIGH\"}}]}]}",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            cmd_sarif_gate(link.to_str().unwrap(), Some("high".into())),
+            ExitCode::from(4)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

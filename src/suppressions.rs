@@ -241,17 +241,16 @@ pub fn load_suppressions(path: &Path) -> Result<Vec<Suppression>, String> {
             }
         }
 
-        // A present-but-non-string `until` (20250101, null, true) must not read as "no expiry".
+        // Absent / null / "" mean no expiry (`suppressions --json` emits null); any other
+        // non-string (20250101, true) must not silently read as "no expiry".
         let until_raw = match until_val {
-            None => None,
-            Some(v) => match v.as_str().filter(|s| !s.is_empty()) {
-                Some(s) => Some(s),
-                None => {
-                    return Err(format!(
-                        "{ctx}: invalid until={v}: expected a non-empty YYYY-MM-DD string"
-                    ));
-                }
-            },
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(s.as_str()),
+            Some(v) => {
+                return Err(format!(
+                    "{ctx}: invalid until={v}: expected a YYYY-MM-DD string"
+                ));
+            }
         };
         let (until_norm, expired) = parse_until(until_raw, &ctx)?;
 
@@ -489,7 +488,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("advisor_supp_until_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("u.jsonl");
-        for until in ["20250101", "null", "true", "\"\""] {
+        for until in ["20250101", "true", "[]", "{}"] {
             std::fs::write(
                 &path,
                 format!(
@@ -499,6 +498,18 @@ mod tests {
             .unwrap();
             let err = load_suppressions(&path).unwrap_err();
             assert!(err.contains("invalid until="), "until={until}: {err}");
+        }
+        // null / "" mean no expiry (`suppressions --json` emits null), so they round-trip.
+        for until in ["null", "\"\""] {
+            std::fs::write(
+                &path,
+                format!(
+                    "{{\"rule_id\":\"advisor/low/a\",\"file\":\"x.py\",\"reason\":\"r\",\"until\":{until}}}\n"
+                ),
+            )
+            .unwrap();
+            let loaded = load_suppressions(&path).unwrap();
+            assert_eq!(loaded[0].until, None, "until={until}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

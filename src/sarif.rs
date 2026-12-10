@@ -277,13 +277,18 @@ fn resolve_relative(path: &str, roots: &[std::path::PathBuf]) -> Result<Option<S
         )
     };
     if p.is_absolute() {
-        if p.components().any(|c| c.as_os_str() == "..") {
-            return Err(escapes());
-        }
+        // Collapse `.`/`..` first: `/repo/src/../lib.rs` stays inside the root,
+        // `/repo/../etc/x` lands outside it (Ok(None)).
+        let lexical = if cfg!(windows) {
+            path.replace('\\', "/")
+        } else {
+            path.to_string()
+        };
+        let norm = std::path::PathBuf::from(crate::fs::posix_normpath(&lexical));
         // The finding may spell the root through a symlink (or the root may be
         // given as one), so also try the path's real location.
-        let real = sarif_canonical(p);
-        for cand in std::iter::once(p).chain(real.as_deref()) {
+        let real = sarif_canonical(&norm);
+        for cand in std::iter::once(norm.as_path()).chain(real.as_deref()) {
             for root in roots {
                 if let Ok(rel) = cand.strip_prefix(root) {
                     return Ok(Some(rel.to_string_lossy().replace('\\', "/")));
@@ -354,16 +359,17 @@ pub fn findings_to_sarif(
                 "properties": {"tags": [format!("severity:{}", f.severity.to_lowercase())]},
             }));
         }
-        // An absolute path outside the root is kept as given (absolute URI, no
-        // %SRCROOT% base) rather than aborting the whole document.
-        let (quoted, in_root) = match resolve_relative(&file_path, &roots)? {
-            Some(rel) => (url_quote(&rel), true),
+        // An absolute path outside the root must not abort the whole document, nor
+        // leak into an uploaded SARIF: the result is kept (so the gate still sees
+        // its severity) but without `locations`.
+        let quoted = match resolve_relative(&file_path, &roots)? {
+            Some(rel) => Some(url_quote(&rel)),
             None => {
                 eprintln!(
-                    "warning: sarif: file_path {file_path:?} is outside target_dir {}; keeping the path as given",
+                    "warning: sarif: file_path {file_path:?} is outside target_dir {}; emitting the result without a location",
                     roots[0].display()
                 );
-                (file_uri(&file_path.replace('\\', "/")), false)
+                None
             }
         };
 
@@ -385,25 +391,27 @@ pub fn findings_to_sarif(
             }
         }
 
-        let mut physical = Map::new();
-        physical.insert(
-            "artifactLocation".into(),
-            if in_root {
-                json!({"uri": quoted, "uriBaseId": "%SRCROOT%"})
-            } else {
-                json!({"uri": quoted})
-            },
-        );
-        if !region.is_empty() {
-            physical.insert("region".into(), Value::Object(region));
-        }
+        let locations = quoted.as_ref().map(|uri| {
+            let mut physical = Map::new();
+            physical.insert(
+                "artifactLocation".into(),
+                json!({"uri": uri, "uriBaseId": "%SRCROOT%"}),
+            );
+            if !region.is_empty() {
+                physical.insert("region".into(), Value::Object(region));
+            }
+            json!([{"physicalLocation": Value::Object(physical)}])
+        });
 
         let line_tok = match line {
             None => "?".to_string(),
             Some(l) => l.to_string(),
         };
+        let fingerprint_path = quoted
+            .clone()
+            .unwrap_or_else(|| file_path.replace('\\', "/"));
         let mut hasher = Sha1::new();
-        hasher.update(format!("{rule_id}|{quoted}|{line_tok}").as_bytes());
+        hasher.update(format!("{rule_id}|{fingerprint_path}|{line_tok}").as_bytes());
         let digest = hasher.finalize();
         let mut head = [0u8; 8];
         head.copy_from_slice(&digest[..8]);
@@ -420,15 +428,23 @@ pub fn findings_to_sarif(
             );
         }
 
-        results.push(json!({
-            "ruleId": rule_id,
-            "ruleIndex": rule_index_by_id[&rule_id],
-            "level": level_for(&f.severity),
-            "message": {"text": strip_controls(if f.description.is_empty() { "advisor finding" } else { &f.description }, true)},
-            "locations": [{"physicalLocation": Value::Object(physical)}],
-            "partialFingerprints": {"primaryLocationLineHash": fingerprint},
-            "properties": Value::Object(props),
-        }));
+        let mut result = Map::new();
+        result.insert("ruleId".into(), json!(rule_id));
+        result.insert("ruleIndex".into(), json!(rule_index_by_id[&rule_id]));
+        result.insert("level".into(), json!(level_for(&f.severity)));
+        result.insert(
+            "message".into(),
+            json!({"text": strip_controls(if f.description.is_empty() { "advisor finding" } else { &f.description }, true)}),
+        );
+        if let Some(locations) = locations {
+            result.insert("locations".into(), locations);
+        }
+        result.insert(
+            "partialFingerprints".into(),
+            json!({"primaryLocationLineHash": fingerprint}),
+        );
+        result.insert("properties".into(), Value::Object(props));
+        results.push(Value::Object(result));
     }
 
     Ok(json!({
@@ -467,9 +483,10 @@ pub fn fail_on_rank(threshold: &str) -> Option<u8> {
 }
 
 /// Severity rank of one SARIF result. Prefers advisor's own
-/// `properties.severity` (an unrecognised one such as `UNKNOWN` ranks highest,
-/// like `audit --fail-on`); falls back to the SARIF `level`, which is lossy
-/// (CRITICAL and HIGH both emit `error`).
+/// `properties.severity` (advisor's literal `UNKNOWN` ranks highest, like
+/// `audit --fail-on`); falls back to the SARIF `level`, which is lossy
+/// (CRITICAL and HIGH both emit `error`). Any other unrecognised string comes
+/// from a third-party tool and also falls back to `level`.
 fn gate_rank(result: &Map<String, Value>) -> u8 {
     let advisor_severity = result
         .get("properties")
@@ -477,7 +494,12 @@ fn gate_rank(result: &Map<String, Value>) -> u8 {
         .and_then(|p| p.get("severity"))
         .and_then(Value::as_str);
     if let Some(sev) = advisor_severity {
-        return fail_on_rank(sev).unwrap_or(u8::MAX);
+        if sev.trim().eq_ignore_ascii_case("unknown") {
+            return u8::MAX;
+        }
+        if let Some(rank) = fail_on_rank(sev) {
+            return rank;
+        }
     }
     match result.get("level") {
         Some(Value::String(level)) => match level.as_str() {
@@ -586,6 +608,21 @@ mod tests {
         assert_eq!(sarif_gate_tripped(&doc, high), Ok(true));
         assert_eq!(
             sarif_gate_tripped(&doc, fail_on_rank("critical").unwrap()),
+            Ok(true)
+        );
+        // Third-party tools may put anything in properties.severity: only the literal
+        // UNKNOWN is special, anything else unrecognised falls back to `level`.
+        let third_party = json!({"runs": [{"results": [
+            {"properties": {"severity": "moderate"}, "level": "warning"},
+            {"properties": {"severity": "info"}, "level": "note"}
+        ]}]});
+        assert_eq!(
+            sarif_gate_tripped(&third_party, fail_on_rank("critical").unwrap()),
+            Ok(false)
+        );
+        assert_eq!(sarif_gate_tripped(&third_party, high), Ok(false));
+        assert_eq!(
+            sarif_gate_tripped(&third_party, fail_on_rank("medium").unwrap()),
             Ok(true)
         );
     }
@@ -716,7 +753,7 @@ mod tests {
         let f = |fp: &str| Finding {
             file_path: fp.into(),
             severity: "LOW".into(),
-            description: format!("d {fp}"),
+            description: "d".into(),
             evidence: String::new(),
             fix: String::new(),
             rule_id: None,
@@ -740,20 +777,23 @@ mod tests {
         assert_eq!(uri(0)["uri"], "src/a.rs");
         assert_eq!(uri(0)["uriBaseId"], "%SRCROOT%");
         assert_eq!(uri(1)["uri"], "src/a.rs");
-        // Outside path is kept (finding not dropped), as an absolute URI with no base.
-        assert_eq!(uri(2)["uri"], "file:///definitely/not/under/the/root.rs");
-        assert!(uri(2).get("uriBaseId").is_none());
-        assert_eq!(
-            res[2]["locations"][0]["physicalLocation"]["region"]["startLine"],
-            3
-        );
-        // `..` inside an absolute path is still rejected.
-        let escape = format!(
-            "{}/../../etc/passwd",
-            real.canonicalize().unwrap().display()
-        );
-        let err = findings_to_sarif(&[f(&escape)], "t", &link, "advisor").unwrap_err();
-        assert!(err.contains("via '..'"), "{err}");
+        // Outside path: the result is kept (the gate still sees it) but its absolute
+        // path is not written into the uploadable document.
+        assert_eq!(res[2]["properties"]["severity"], "LOW");
+        assert!(res[2].get("locations").is_none());
+        assert!(!doc.to_string().contains("definitely"));
+        // `..` that stays inside the root is normalised, not rejected.
+        let real_root = real.canonicalize().unwrap();
+        let inside = format!("{}/src/../src/a.rs:7", real_root.display());
+        let doc = findings_to_sarif(&[f(&inside)], "t", &link, "advisor").unwrap();
+        let loc = &doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
+        assert_eq!(loc["artifactLocation"]["uri"], "src/a.rs");
+        assert_eq!(loc["region"]["startLine"], 7);
+        // `..` that climbs out of the root takes the outside-path route (no abort, no location).
+        let escape = format!("{}/../../etc/passwd", real_root.display());
+        let doc = findings_to_sarif(&[f(&escape)], "t", &link, "advisor").unwrap();
+        assert!(doc["runs"][0]["results"][0].get("locations").is_none());
+        assert!(!doc.to_string().contains("passwd"));
     }
 
     #[test]
