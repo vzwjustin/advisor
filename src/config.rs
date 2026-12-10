@@ -16,17 +16,14 @@ pub const KNOWN_MODEL_SHORTCUTS: [&str; 3] = ["opus", "sonnet", "haiku"];
 /// Hard ceiling on the runner pool size (`POOL_SIZE_CEILING`).
 pub const POOL_SIZE_CEILING: i64 = 20;
 
-/// Claude Code custom-model prefix from `/model` (e.g. `cc/claude-opus-5-5`).
-pub const CLAUDE_CODE_MODEL_PREFIX: &str = "cc/";
-
 /// Default advisor (Opus) model id for Claude Code spawn.
-pub const DEFAULT_ADVISOR_MODEL: &str = "cc/claude-opus-5-5";
+pub const DEFAULT_ADVISOR_MODEL: &str = "claude-opus-5-5";
 
 /// Default runner (Sonnet) model id for Claude Code spawn.
-pub const DEFAULT_RUNNER_MODEL: &str = "cc/claude-sonnet-5-5";
+pub const DEFAULT_RUNNER_MODEL: &str = "claude-sonnet-5-5";
 
 /// Default explorer (Haiku) model id for Claude Code spawn.
-pub const DEFAULT_EXPLORER_MODEL: &str = "cc/claude-haiku-5-5";
+pub const DEFAULT_EXPLORER_MODEL: &str = "claude-haiku-5-5";
 
 /// Default per-explorer output character ceiling.
 pub const DEFAULT_EXPLORER_OUTPUT_CHAR_CEILING: i64 = 40_000;
@@ -34,11 +31,11 @@ pub const DEFAULT_EXPLORER_OUTPUT_CHAR_CEILING: i64 = 40_000;
 /// Default per-explorer distinct-file-read ceiling.
 pub const DEFAULT_EXPLORER_FILE_READ_CEILING: i64 = 40;
 
-// Long-form model id matcher: API ids, Claude Code `cc/` custom models, Cursor
+// Long-form model id matcher: API ids, Cursor
 // thinking suffixes, and `claude-fable-N` / `claude-mythos-N`.
 static LONG_FORM_MODEL_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"^(?:cc/)?(?:Codex|claude)-(?:fable|mythos|opus|sonnet|haiku)-\d+(?:[.-]\d+){0,3}(?:-\d{8})?(?:-(?:thinking-(?:high|medium|low|xhigh)(?:-fast)?|fast))?$",
+        r"^(?:Codex|claude)-(?:fable|mythos|opus|sonnet|haiku)-\d+(?:[.-]\d+){0,3}(?:-\d{8})?(?:-(?:thinking-(?:high|medium|low|xhigh)(?:-fast)?|fast))?$",
     )
     .expect("model-id regex is a valid compile-time constant")
 });
@@ -57,7 +54,7 @@ pub fn normalize_model_id(name: &str) -> (String, Option<String>) {
     if let Some(caps) = MID_FORM_MODEL_RE.captures(trimmed) {
         let family = caps.get(1).unwrap().as_str();
         let ver = caps.get(2).unwrap().as_str().replace('.', "-");
-        let (normalized, _) = normalize_model_id(&format!("claude-{family}-{ver}"));
+        let normalized = format!("claude-{family}-{ver}");
         return (
             normalized.clone(),
             Some(format!(
@@ -67,16 +64,10 @@ pub fn normalize_model_id(name: &str) -> (String, Option<String>) {
     }
     if trimmed.contains("claude-") && trimmed.contains('.') {
         let fixed = trimmed.replace('.', "-");
-        return normalize_model_id(&fixed);
-    }
-    if (trimmed.starts_with("claude-") || trimmed.starts_with("Codex-"))
-        && !trimmed.starts_with(CLAUDE_CODE_MODEL_PREFIX)
-    {
-        let fixed = format!("{CLAUDE_CODE_MODEL_PREFIX}{trimmed}");
         return (
             fixed.clone(),
             Some(format!(
-                "normalized {trimmed:?} → {fixed:?} (Claude Code /model uses cc/ custom IDs)"
+                "normalized {trimmed:?} → {fixed:?} (dotted IDs are rejected by the API)"
             )),
         );
     }
@@ -504,15 +495,15 @@ mod tests {
         assert!(is_known_model("opus"));
         assert!(is_known_model("claude-opus-4-7"));
         assert!(is_known_model("claude-opus-5-5"));
-        assert!(is_known_model("cc/claude-opus-5-5"));
-        assert!(is_known_model("cc/claude-fable-5"));
+        assert!(!is_known_model("cc/claude-opus-5-5"));
+        assert!(is_known_model("claude-fable-5"));
         assert!(is_known_model("claude-fable-5-2"));
         assert!(is_known_model("claude-mythos-5-2"));
         assert!(is_known_model("claude-sonnet-5-5"));
         // Previous-generation ids stay valid for users who pin them.
         assert!(is_known_model("claude-opus-4-8"));
-        assert!(is_known_model("cc/claude-haiku-4-5-20251001"));
-        assert!(is_known_model("cc/claude-haiku-5-5"));
+        assert!(is_known_model("claude-haiku-4-5-20251001"));
+        assert!(is_known_model("claude-haiku-5-5"));
         assert!(is_known_model("claude-opus-4-8-thinking-high"));
         assert!(is_known_model("claude-opus-4-8-thinking-high-fast"));
         assert!(!is_known_model("opus-4-5"));
@@ -523,17 +514,14 @@ mod tests {
 
     #[test]
     fn normalize_model_id_fixes_mid_form_and_dots() {
-        assert_eq!(normalize_model_id("opus-5-5").0, "cc/claude-opus-5-5");
-        assert_eq!(
-            normalize_model_id("claude-opus-5.5").0,
-            "cc/claude-opus-5-5"
-        );
-        assert_eq!(
-            normalize_model_id("claude-opus-5-5").0,
-            "cc/claude-opus-5-5"
-        );
+        assert_eq!(normalize_model_id("opus-5-5").0, "claude-opus-5-5");
+        assert_eq!(normalize_model_id("claude-opus-5.5").0, "claude-opus-5-5");
+        assert_eq!(normalize_model_id("claude-opus-5-5").0, "claude-opus-5-5");
         assert_eq!(normalize_model_id("opus").0, "opus");
         assert!(normalize_model_id("opus-5-5").1.is_some());
+        assert!(normalize_model_id("claude-opus-5.5").1.is_some());
+        // Full ids pass through untouched (no prefix is added).
+        assert!(normalize_model_id("claude-opus-5-5").1.is_none());
     }
 
     #[test]
@@ -542,7 +530,7 @@ mod tests {
         input.advisor_model = "opus-5-5".to_string();
         input.warn_unknown_model = false;
         let cfg = default_team_config(input);
-        assert_eq!(cfg.advisor_model, "cc/claude-opus-5-5");
+        assert_eq!(cfg.advisor_model, "claude-opus-5-5");
     }
 
     #[test]

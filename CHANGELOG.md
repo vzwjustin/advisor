@@ -9,9 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Default models** are now `cc/claude-opus-5-5` (advisor), `cc/claude-sonnet-5-5`
-  (coders), and `cc/claude-haiku-5-5` (explorers) — were Opus 4.8 / Sonnet 4.6 /
+- **Default models** are now `claude-opus-5-5` (advisor), `claude-sonnet-5-5`
+  (coders), and `claude-haiku-5-5` (explorers) — were Opus 4.8 / Sonnet 4.6 /
   Haiku 4.5. Previous-generation IDs remain valid when pinned.
+- **`cc/` model prefix removed.** Model IDs are no longer rewritten to
+  `cc/claude-*`, `cc/`-prefixed IDs are no longer accepted as known models, and
+  the `CLAUDE_CODE_MODEL_PREFIX` export is gone. Dotted IDs
+  (`claude-opus-5.5`) and mid-form IDs (`opus-5-5`) are still auto-fixed.
 - **Bundled pricing** updated to Opus 5.5 / Sonnet 5.5 / Haiku 5.5 rates
   (cents per MTok: opus 400/2000, sonnet 200/1000, haiku 10/50), as of 2026-11-03.
   Fable and Mythos model IDs are now estimated on the opus tier instead of

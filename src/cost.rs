@@ -454,7 +454,7 @@ mod tests {
         assert_eq!(family_of("claude-haiku-5-5"), "haiku");
         assert_eq!(family_of("gpt-4"), "sonnet"); // unknown -> sonnet fallback
         assert_eq!(family_of("OPUS"), "opus"); // case-insensitive
-        assert_eq!(family_of("cc/claude-fable-5-2"), "opus");
+        assert_eq!(family_of("claude-fable-5-2"), "opus");
         assert_eq!(family_of("claude-mythos-5-2"), "opus");
     }
 
@@ -485,8 +485,8 @@ mod tests {
         let est = estimate_cost(
             &tasks,
             None,
-            "cc/claude-opus-5-5",
-            "cc/claude-sonnet-5-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
             2,
             Some(5),
             "claude-haiku-5-5",
