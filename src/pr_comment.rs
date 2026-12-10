@@ -32,14 +32,60 @@ fn escape_html(text: &str) -> String {
     out
 }
 
-/// Escape a field for a `<summary>` element (escape, then `|`→`\|`, newline→space).
-fn escape_summary(text: &str) -> String {
-    escape_html(text).replace('|', "\\|").replace('\n', " ")
+/// Insert an empty HTML comment after `@` so GitHub does not notify the user.
+/// A backslash does not stop the mention filter; the comment splits the text node.
+fn neutralize_mentions(text: &str) -> String {
+    text.replace('@', "@<!---->")
 }
 
-/// Escape a field for an inline `<code>` element (escape, then backtick→U+2018).
+/// Escape a field for a `<summary>` element (escape, CR/LF→space, defuse mentions).
+/// No `|` escape: `<summary>` is HTML, not a table cell, so `\|` would show a backslash.
+fn escape_summary(text: &str) -> String {
+    neutralize_mentions(&escape_html(text).replace(['\r', '\n'], " "))
+}
+
+/// Escape a field for an inline `<code>` element (escape, CR/LF→space, backtick→U+2018).
 fn escape_inline_code(text: &str) -> String {
-    escape_html(text).replace('`', "\u{2018}")
+    escape_html(text)
+        .replace(['\r', '\n'], " ")
+        .replace('`', "\u{2018}")
+}
+
+/// Escape a free-text field rendered as Markdown body text: HTML-escape, then
+/// defuse links/images (`[`/`]`, with `\` doubled so an input backslash cannot
+/// cancel the escape), @mentions, and block markers that start a later line
+/// (a ``` line would open a fence that swallows `</details>`).
+///
+/// Text inside backtick code spans shows the escapes literally (`args\[1\]`,
+/// `@<!---->property`), because CommonMark renders code spans verbatim. This is
+/// on purpose: passing code spans through raw would let an unbalanced backtick
+/// reopen link and mention injection.
+fn escape_markdown(text: &str) -> String {
+    let text = escape_html(text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]");
+    neutralize_mentions(&text)
+        .split('\n')
+        .enumerate()
+        .map(|(i, line)| {
+            // The first line follows the bold label, so it cannot start a block.
+            let body = line.trim_start();
+            let marker = i > 0
+                && (body.starts_with("```")
+                    || body.starts_with("~~~")
+                    || body.starts_with(['#', '-', '+', '*']));
+            if marker {
+                let indent = &line[..line.len() - body.len()];
+                format!("{indent}\\{body}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Cap a single evidence block at `EVIDENCE_BYTE_CAP` UTF-8 bytes. Mirrors
@@ -151,13 +197,13 @@ pub fn format_pr_comment(findings: &[Finding]) -> String {
                 title
             ),
             String::new(),
-            format!("**Description:** {}", escape_html(&f.description)),
+            format!("**Description:** {}", escape_markdown(&f.description)),
             String::new(),
         ];
         if !f.expected_vs_actual.is_empty() {
             block.push(format!(
                 "**Expected → Actual:** {}",
-                escape_html(&f.expected_vs_actual)
+                escape_markdown(&f.expected_vs_actual)
             ));
             block.push(String::new());
         }
@@ -173,7 +219,7 @@ pub fn format_pr_comment(findings: &[Finding]) -> String {
         block.push(evidence_neutralized);
         block.push("```".to_string());
         block.push(String::new());
-        block.push(format!("**Fix:** {}", escape_html(&f.fix)));
+        block.push(format!("**Fix:** {}", escape_markdown(&f.fix)));
         if let Some(rule_id) = &f.rule_id {
             if !rule_id.is_empty() {
                 block.push(String::new());
@@ -292,6 +338,83 @@ mod tests {
         assert_eq!(
             format_pr_comment(&findings),
             g["html_escape"].as_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn crlf_cannot_split_the_summary_line() {
+        let out = format_pr_comment(&[f(
+            "a\r\n\r\nb.py",
+            "HIGH\r\n",
+            "t1\r\n\r\nt2 | t3",
+            "ev",
+            "fix",
+            None,
+            "",
+        )]);
+        let summary: Vec<&str> = out.lines().filter(|l| l.starts_with("<details>")).collect();
+        assert_eq!(summary.len(), 1);
+        assert!(summary[0].ends_with("</summary>"), "{}", summary[0]);
+        assert!(summary[0].contains("t2 | t3"), "no backslash before |");
+        assert!(!summary[0].contains("\\|"));
+    }
+
+    #[test]
+    fn markdown_in_free_text_is_neutralised() {
+        let out = format_pr_comment(&[f(
+            "x.py",
+            "HIGH",
+            "see ![x](http://e) ping @user\n```\nnot evidence",
+            "ev",
+            "ok\n```\n![y](http://e)",
+            None,
+            "a\r```\n@bob",
+        )]);
+        // Only the evidence fence may open a code block.
+        let fences = out.lines().filter(|l| l.starts_with("```")).count();
+        assert_eq!(fences, 2, "{out}");
+        assert!(out.contains("</details>"));
+        // The `<summary>` line is an HTML block (not Markdown), so only check the body.
+        let body: String = out
+            .lines()
+            .filter(|l| !l.starts_with("<details>"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!body.contains("![x]") && !body.contains("![y]"));
+        assert!(body.contains("!\\[x\\](http://e)"));
+        assert!(!out.contains("@user") && !out.contains("@bob"));
+        assert!(out.contains("@<!---->user") && out.contains("@<!---->bob"));
+    }
+
+    #[test]
+    fn input_backslash_cannot_cancel_bracket_escape() {
+        assert_eq!(escape_markdown("\\[x\\](u)"), "\\\\\\[x\\\\\\](u)");
+    }
+
+    #[test]
+    fn hostile_findings_keep_counts_and_truncation() {
+        let findings: Vec<Finding> = (0..200)
+            .map(|i| {
+                f(
+                    "x.py",
+                    "HIGH",
+                    &format!("d{i}\n```\n@u {}", "y".repeat(300)),
+                    &"e".repeat(400),
+                    &format!("```\nfix {}", "z".repeat(300)),
+                    None,
+                    "",
+                )
+            })
+            .collect();
+        let out = format_pr_comment(&findings);
+        assert!(out.contains("| HIGH | 200 |"));
+        assert!(out.contains("_Output truncated"));
+        let opened = out.matches("<details>").count();
+        assert_eq!(opened, out.matches("</details>").count());
+        assert!(out.contains(&format!("{} findings omitted", 200 - opened)));
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with("```")).count(),
+            opened * 2
         );
     }
 }

@@ -4,7 +4,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Response, Server};
 
 use crate::cost::estimate_cost;
@@ -12,7 +12,7 @@ use crate::focus::{FocusTask, create_focus_tasks};
 use crate::fs::CONTENT_SCAN_LIMIT;
 use crate::history::{HISTORY_SCHEMA_VERSION, HistoryEntry, history_path, load_recent};
 use crate::live::{LIVE_SCHEMA_VERSION, latest_seq, live_events_path, load_recent_events};
-use crate::rank::{load_advisorignore, rank_files_with_base};
+use crate::rank::{ADVISORIGNORE_FILENAME, load_advisorignore, rank_files_with_base};
 
 // Embedded assets via include_str!
 const INDEX_HTML: &str = include_str!("web/assets/index.html");
@@ -220,7 +220,19 @@ fn discover(target: &Path, file_types: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-type PlanCache = Option<(String, u8, Option<String>, Vec<FocusTask>)>;
+/// Source edits are not tracked by mtime, so a cached plan expires after this long.
+const PLAN_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct PlanCacheEntry {
+    file_types: String,
+    min_priority: u8,
+    history_token: Option<String>,
+    ignore_token: Option<String>,
+    built_at: Instant,
+    tasks: Vec<FocusTask>,
+}
+
+type PlanCache = Option<PlanCacheEntry>;
 
 fn rank_target_cached(
     state: &AppState,
@@ -230,18 +242,26 @@ fn rank_target_cached(
 ) -> Result<Vec<FocusTask>, String> {
     let min_priority = min_priority.clamp(1, 5);
     let (_, history_token, _) = get_file_mtime_info(&history_path(&state.target));
-    if let Some((ft, mp, ht, tasks)) = cache {
-        if ft == file_types && *mp == min_priority && *ht == history_token {
-            return Ok(tasks.clone());
+    let (_, ignore_token, _) = get_file_mtime_info(&state.target.join(ADVISORIGNORE_FILENAME));
+    if let Some(c) = cache {
+        if c.file_types == file_types
+            && c.min_priority == min_priority
+            && c.history_token == history_token
+            && c.ignore_token == ignore_token
+            && c.built_at.elapsed() < PLAN_CACHE_TTL
+        {
+            return Ok(c.tasks.clone());
         }
     }
     let tasks = rank_target(state, file_types, min_priority)?;
-    *cache = Some((
-        file_types.to_string(),
+    *cache = Some(PlanCacheEntry {
+        file_types: file_types.to_string(),
         min_priority,
         history_token,
-        tasks.clone(),
-    ));
+        ignore_token,
+        built_at: Instant::now(),
+        tasks: tasks.clone(),
+    });
     Ok(tasks)
 }
 
@@ -322,12 +342,33 @@ fn send_text(request: tiny_http::Request, body: &str, content_type: &str) {
 }
 
 fn host_header_allowed(host_header: &str, bound_port: u16) -> bool {
-    let allowed_hosts = [
-        format!("127.0.0.1:{bound_port}"),
-        format!("localhost:{bound_port}"),
-        format!("[::1]:{bound_port}"),
-    ];
-    !host_header.is_empty() && allowed_hosts.iter().any(|allowed| host_header == allowed)
+    // Browsers omit the port from `Host` when it is the scheme default (80).
+    ["127.0.0.1", "localhost", "[::1]"].iter().any(|host| {
+        host_header == format!("{host}:{bound_port}") || (bound_port == 80 && host_header == *host)
+    })
+}
+
+// A cross-site page can fire simple GETs (`fetch(url, {mode: 'no-cors'})`) that pass the
+// Host check; the response is unreadable but /api/plan would still walk the tree.
+// The static page routes stay reachable so links to the dashboard from other sites work.
+fn cross_site_request(route: &str, sec_fetch_site: &str, origin: &str, bound_port: u16) -> bool {
+    let static_page = matches!(route, "/" | "/index.html") || route.starts_with("/static/");
+    !static_page
+        && (sec_fetch_site.eq_ignore_ascii_case("cross-site")
+            || (!origin.is_empty()
+                && !origin
+                    .strip_prefix("http://")
+                    .is_some_and(|host| host_header_allowed(host, bound_port))))
+}
+
+// Cursor for the next poll, taken from the events actually returned: a token from a
+// second read of the file would skip events appended between the two reads.
+fn events_next_token(events: &[serde_json::Value], since: Option<i64>, file_latest: i64) -> i64 {
+    match events.iter().filter_map(|e| e["seq"].as_i64()).max() {
+        Some(max_seq) => max_seq,
+        // No new events: keep the caller's cursor, or reset to 0 if the file shrank under it.
+        None => since.filter(|s| (0..=file_latest).contains(s)).unwrap_or(0),
+    }
 }
 
 fn history_entry_json(e: &HistoryEntry) -> serde_json::Value {
@@ -364,17 +405,14 @@ fn handle_get(
 ) {
     // DNS-rebinding defense: verify Host header against the server's local
     // listening port. The request remote port is the client's ephemeral port.
-    let host_header = request
-        .headers()
-        .iter()
-        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Host"))
-        .map(|h| h.value.as_str())
-        .unwrap_or("");
-
-    if !host_header_allowed(host_header, bound_port) {
-        send_json(request, 403, &json!({"error": "forbidden"}));
-        return;
-    }
+    let header = |name: &str| -> String {
+        request
+            .headers()
+            .iter()
+            .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+            .map(|h| h.value.as_str().to_string())
+            .unwrap_or_default()
+    };
 
     let url_str = request.url();
     let mut parts = url_str.splitn(2, '?');
@@ -382,6 +420,18 @@ fn handle_get(
     let route_owned = route.to_string();
     let query_str = parts.next().unwrap_or("");
     let qs = parse_query(query_str);
+
+    if !host_header_allowed(&header("Host"), bound_port)
+        || cross_site_request(
+            &route_owned,
+            &header("Sec-Fetch-Site"),
+            &header("Origin"),
+            bound_port,
+        )
+    {
+        send_json(request, 403, &json!({"error": "forbidden"}));
+        return;
+    }
 
     match route_owned.as_str() {
         "/" | "/index.html" => {
@@ -558,16 +608,7 @@ fn handle_get(
                 .unwrap_or(200)
                 .clamp(1, 1000);
             let events = load_recent_events(&state.target, since, limit);
-            let file_latest = latest_seq(&state.target);
-            let next_token = if file_latest > 0 {
-                if let Some(s) = since {
-                    if s > file_latest { 0 } else { file_latest }
-                } else {
-                    file_latest
-                }
-            } else {
-                0
-            };
+            let next_token = events_next_token(&events, since, latest_seq(&state.target));
             let payload = json!({
                 "schema_version": LIVE_SCHEMA_VERSION,
                 "target": state.target.display().to_string(),
@@ -696,5 +737,144 @@ mod tests {
         assert!(!host_header_allowed("", 7070));
         assert!(!host_header_allowed("127.0.0.1:51234", 7070));
         assert!(!host_header_allowed("evil.example:7070", 7070));
+    }
+
+    #[test]
+    fn test_host_header_allowed_bare_host_only_on_port_80() {
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            assert!(host_header_allowed(host, 80), "{host}");
+            assert!(host_header_allowed(&format!("{host}:80"), 80), "{host}:80");
+            assert!(!host_header_allowed(host, 7070), "{host}");
+        }
+        assert!(!host_header_allowed("evil.example", 80));
+    }
+
+    #[test]
+    fn test_cross_site_request_rejected() {
+        let api = "/api/plan";
+        // Same-origin fetch / address-bar navigation / non-browser client.
+        assert!(!cross_site_request(api, "same-origin", "", 7070));
+        assert!(!cross_site_request(api, "none", "", 7070));
+        assert!(!cross_site_request(api, "", "", 7070));
+        assert!(!cross_site_request(api, "", "http://127.0.0.1:7070", 7070));
+        assert!(!cross_site_request(api, "", "http://localhost:7070", 7070));
+        // A foreign page: Sec-Fetch-Site and/or a foreign or opaque Origin.
+        assert!(cross_site_request(api, "cross-site", "", 7070));
+        assert!(cross_site_request(api, "Cross-Site", "", 7070));
+        assert!(cross_site_request(api, "", "https://evil.example", 7070));
+        assert!(cross_site_request(api, "", "http://localhost:9999", 7070));
+        assert!(cross_site_request(api, "", "null", 7070));
+    }
+
+    #[test]
+    fn test_cross_site_navigation_serves_page_but_not_api() {
+        use std::io::{BufRead, Write};
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = plan_state(dir.path());
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let mut cache: PlanCache = None;
+        for (path, want) in [
+            ("/", "200"),
+            ("/index.html", "200"),
+            ("/static/app.js", "200"),
+            ("/api/plan", "403"),
+            ("/api/history", "403"),
+        ] {
+            let client = std::thread::spawn(move || {
+                let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                write!(
+                    s,
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                     Sec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let mut status = String::new();
+                std::io::BufReader::new(s).read_line(&mut status).unwrap();
+                status
+            });
+            handle_get(&state, server.recv().unwrap(), port, &mut cache);
+            let status = client.join().unwrap();
+            assert!(
+                status.starts_with(&format!("HTTP/1.1 {want}")),
+                "{path}: {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_events_next_token_comes_from_returned_events() {
+        let ev = |seq: i64| json!({"seq": seq});
+        // File grew to 9 after the events were read: the cursor must stay at 5.
+        assert_eq!(events_next_token(&[ev(3), ev(5)], Some(2), 9), 5);
+        assert_eq!(events_next_token(&[ev(3), ev(5)], None, 9), 5);
+        // No new events: keep the cursor; reset it when it is past the end of the file.
+        assert_eq!(events_next_token(&[], Some(4), 9), 4);
+        assert_eq!(events_next_token(&[], Some(20), 9), 0);
+        assert_eq!(events_next_token(&[], None, 9), 0);
+    }
+
+    fn plan_state(dir: &Path) -> AppState {
+        AppState {
+            target: dir.to_path_buf(),
+            default_file_types: "*.rs".into(),
+            default_min_priority: 1,
+            default_max_runners: 1,
+            default_advisor_model: "opus".into(),
+            default_runner_model: "sonnet".into(),
+        }
+    }
+
+    #[test]
+    fn test_plan_cache_invalidated_by_advisorignore_edit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}").unwrap();
+        std::fs::write(dir.path().join("b.rs"), "fn b() {}").unwrap();
+        let state = plan_state(dir.path());
+        let mut cache: PlanCache = None;
+        assert_eq!(
+            rank_target_cached(&state, "*.rs", 1, &mut cache)
+                .unwrap()
+                .len(),
+            2
+        );
+        std::fs::write(dir.path().join(ADVISORIGNORE_FILENAME), "b.rs\n").unwrap();
+        assert_eq!(
+            rank_target_cached(&state, "*.rs", 1, &mut cache)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_plan_cache_expires_so_source_edits_show_up() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}").unwrap();
+        let state = plan_state(dir.path());
+        let mut cache: PlanCache = None;
+        assert_eq!(
+            rank_target_cached(&state, "*.rs", 1, &mut cache)
+                .unwrap()
+                .len(),
+            1
+        );
+        std::fs::write(dir.path().join("b.rs"), "fn b() {}").unwrap();
+        // Fresh entry: still served from cache.
+        assert_eq!(
+            rank_target_cached(&state, "*.rs", 1, &mut cache)
+                .unwrap()
+                .len(),
+            1
+        );
+        cache.as_mut().unwrap().built_at = Instant::now()
+            .checked_sub(PLAN_CACHE_TTL * 2)
+            .expect("monotonic clock has run longer than the TTL");
+        assert_eq!(
+            rank_target_cached(&state, "*.rs", 1, &mut cache)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

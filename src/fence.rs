@@ -7,11 +7,12 @@
 //!   space, invisibles dropped).
 //! - [`fence`] wraps a payload in a code fence it provably cannot escape.
 
-/// Canonical line-break code points. `str.splitlines()` in Python treats all
-/// of these as line breaks; each is replaced with a single space. The list and
-/// order match `_LINEBREAK_TO_SPACE` in the Python source. (Note: a literal
-/// ASCII space and U+00A0 NBSP are included in the Python tuple and replaced
-/// with a space — preserved here for byte parity.)
+/// Canonical line-break code points; each is replaced with a single space.
+/// A superset of `_LINEBREAK_TO_SPACE` in the Python source: its entries come
+/// first in the same order, followed by the remaining `str.splitlines()` breaks
+/// (FS/GS/RS, LS, PS) that the Python tuple missed. (Note: a literal ASCII
+/// space and U+00A0 NBSP are included in the Python tuple and replaced with a
+/// space — preserved here for byte parity.)
 const LINEBREAK_TO_SPACE: &[char] = &[
     '\u{000D}', // \r  (note: the "\r\n" pair is handled char-by-char; result is identical)
     '\u{000A}', // \n
@@ -20,6 +21,11 @@ const LINEBREAK_TO_SPACE: &[char] = &[
     '\u{0020}', // space (present in the Python tuple)
     '\u{00A0}', // NBSP
     '\u{0085}', // NEL
+    '\u{001C}', // FS  (str.splitlines() line breaks)
+    '\u{001D}', // GS
+    '\u{001E}', // RS
+    '\u{2028}', // LS
+    '\u{2029}', // PS
 ];
 
 /// Zero-width / invisible code points dropped entirely (bidi controls, ZWSP,
@@ -181,5 +187,14 @@ mod tests {
     fn sanitize_inline_drops_invisible_and_bidi() {
         // ZWSP (U+200B) and RLO (U+202E) are dropped: "p<ZWSP>q<RLO>R" -> "pqR"
         assert_eq!(sanitize_inline("p\u{200b}q\u{202e}R"), "pqR");
+    }
+
+    #[test]
+    fn sanitize_inline_replaces_splitlines_breaks() {
+        // Every other `str.splitlines()` break (FS/GS/RS, LS, PS) becomes a space.
+        assert_eq!(
+            sanitize_inline("a\u{1c}b\u{1d}c\u{1e}d\u{2028}e\u{2029}f"),
+            "a b c d e f"
+        );
     }
 }
