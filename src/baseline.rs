@@ -147,11 +147,14 @@ pub fn write_baseline(path: &Path, entries: &[BaselineEntry]) -> std::io::Result
 }
 
 /// Read entries from a baseline JSONL file. Missing file → empty list; malformed
-/// lines skipped. Mirrors `read_baseline`.
-pub fn read_baseline(path: &Path) -> Vec<BaselineEntry> {
+/// lines skipped; any other read failure (oversized, non-UTF-8, I/O) is an
+/// `Err` so callers cannot mistake it for an empty baseline. Mirrors
+/// `read_baseline`.
+pub fn read_baseline(path: &Path) -> Result<Vec<BaselineEntry>, String> {
     let text = match read_text_capped(path, MAX_ADVISOR_FILE_BYTES) {
         Ok(t) => t,
-        Err(_) => return Vec::new(),
+        Err(crate::fs::ReadCappedError::NotFound) => return Ok(Vec::new()),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
     };
     let mut entries = Vec::new();
     for line in text.lines() {
@@ -188,7 +191,7 @@ pub fn read_baseline(path: &Path) -> Vec<BaselineEntry> {
             _ => continue,
         }
     }
-    entries
+    Ok(entries)
 }
 
 /// `(rule_id, description_hash)` → normalized baseline paths, for abs/rel suffix
@@ -203,17 +206,26 @@ fn baseline_path_index(baseline: &[BaselineEntry]) -> HashMap<(String, String), 
     idx
 }
 
+/// POSIX (`/…`) or Windows-drive (`C:/…`) absolute, on an already-normalized path.
+fn is_absolute_norm(p: &str) -> bool {
+    p.starts_with('/') || matches!(p.as_bytes(), [d, b':', b'/', ..] if d.is_ascii_alphabetic())
+}
+
 /// Match absolute vs repo-relative spellings of the same path. Bare filenames
-/// (no `/`) never alias — `auth.py` must not suppress `src/auth.py`.
+/// (no `/`) never alias — `auth.py` must not suppress `src/auth.py` — and only
+/// the longer, absolute side may carry the extra prefix: `src/auth.py` must not
+/// suppress `pkg-b/src/auth.py`.
 fn suffix_alias_match(path_norm: &str, baseline_paths: &[String]) -> bool {
     baseline_paths.iter().any(|bp| {
         if path_norm == bp {
             return true;
         }
-        if path_norm.contains('/') && bp.ends_with(&format!("/{path_norm}")) {
+        if path_norm.contains('/') && is_absolute_norm(bp) && bp.ends_with(&format!("/{path_norm}"))
+        {
             return true;
         }
-        if bp.contains('/') && path_norm.ends_with(&format!("/{bp}")) {
+        if bp.contains('/') && is_absolute_norm(path_norm) && path_norm.ends_with(&format!("/{bp}"))
+        {
             return true;
         }
         false
@@ -278,9 +290,7 @@ pub fn diff_against_baseline(findings: &[Finding], baseline: &[BaselineEntry]) -
                 for e in baseline {
                     if e.rule_id == key.1 && e.description_hash == key.2 {
                         let bp = normalize_identity_path(&e.file_path);
-                        if bp.ends_with(&format!("/{}", key.0))
-                            || key.0.ends_with(&format!("/{bp}"))
-                        {
+                        if suffix_alias_match(&key.0, std::slice::from_ref(&bp)) {
                             matched.insert(e.key());
                         }
                     }
@@ -378,10 +388,54 @@ mod tests {
         let written = std::fs::read_to_string(&path).unwrap();
         assert_eq!(written, g["written"].as_str().unwrap());
         assert_eq!(
-            read_baseline(&path).len() as u64,
+            read_baseline(&path).unwrap().len() as u64,
             g["roundtrip_count"].as_u64().unwrap()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_baseline_errors_unless_file_is_missing() {
+        let dir =
+            std::env::temp_dir().join(format!("advisor_baseline_read_err_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Missing file is a legitimately empty baseline.
+        assert!(read_baseline(&dir.join("nope.jsonl")).unwrap().is_empty());
+        // Unreadable (non-UTF-8) must not look like an empty baseline.
+        let bad = dir.join("bad.jsonl");
+        std::fs::write(&bad, b"\xff\xfe{}\n").unwrap();
+        let err = read_baseline(&bad).unwrap_err();
+        assert!(err.contains("bad.jsonl"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deeper_relative_path_does_not_alias_baseline() {
+        let baseline = findings_to_entries(&[f("src/auth.rs", "HIGH", "SQL injection", None)]);
+        let findings = vec![f("pkg-b/src/auth.rs", "HIGH", "SQL injection", None)];
+        let (new, suppressed) = filter_against_baseline(&findings, &baseline);
+        assert_eq!(new.len(), 1);
+        assert!(suppressed.is_empty());
+        let diff = diff_against_baseline(&findings, &baseline);
+        assert_eq!(diff.new.len(), 1);
+        assert_eq!(diff.fixed.len(), 1);
+        // The reverse (baseline holds the deeper spelling) must not alias either.
+        let deep = findings_to_entries(&findings);
+        let shallow = vec![f("src/auth.rs", "HIGH", "SQL injection", None)];
+        assert_eq!(filter_against_baseline(&shallow, &deep).0.len(), 1);
+    }
+
+    #[test]
+    fn absolute_finding_does_not_mark_bare_baseline_entry_matched() {
+        let baseline = findings_to_entries(&[
+            f("src/a.rs", "HIGH", "same issue", None),
+            f("a.rs", "HIGH", "same issue", None),
+        ]);
+        let findings = vec![f("/abs/repo/src/a.rs", "HIGH", "same issue", None)];
+        let diff = diff_against_baseline(&findings, &baseline);
+        assert_eq!(diff.persisting.len(), 1);
+        let fixed: Vec<&str> = diff.fixed.iter().map(|e| e.file_path.as_str()).collect();
+        assert_eq!(fixed, ["a.rs"]);
     }
 
     #[test]

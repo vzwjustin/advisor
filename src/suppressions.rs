@@ -93,6 +93,20 @@ pub fn severity_from_rule_id(rule_id: &str) -> Result<i64, String> {
     Ok(REQUIRES_EXPIRY_ABOVE)
 }
 
+/// Whether `severity_from_rule_id` read a real severity out of the rule id (as
+/// opposed to defaulting to MEDIUM). Callers fail closed on the latter.
+fn severity_recognised(rule_id: &str) -> bool {
+    let mut parts = rule_id.split('/');
+    let first = parts.next().unwrap_or("").to_uppercase();
+    if first == "ADVISOR" {
+        parts
+            .next()
+            .is_some_and(|s| severity_rank(&s.to_uppercase()).is_some())
+    } else {
+        severity_rank(&first).is_some()
+    }
+}
+
 // ── date helpers (UTC) ─────────────────────────────────────────────
 
 fn is_leap(y: i64) -> bool {
@@ -207,7 +221,7 @@ pub fn load_suppressions(path: &Path) -> Result<Vec<Suppression>, String> {
             .get("file_glob")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty());
-        let until_raw = map.get("until").and_then(|v| v.as_str());
+        let until_val = map.get("until");
 
         let rule_id = match rule_id {
             Some(r) if !r.trim().is_empty() => r,
@@ -227,19 +241,37 @@ pub fn load_suppressions(path: &Path) -> Result<Vec<Suppression>, String> {
             }
         }
 
+        // Absent / null / "" mean no expiry (`suppressions --json` emits null); any other
+        // non-string (20250101, true) must not silently read as "no expiry".
+        let until_raw = match until_val {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(s.as_str()),
+            Some(v) => {
+                return Err(format!(
+                    "{ctx}: invalid until={v}: expected a YYYY-MM-DD string"
+                ));
+            }
+        };
         let (until_norm, expired) = parse_until(until_raw, &ctx)?;
 
         let sev_rank = severity_from_rule_id(rule_id).map_err(|e| format!("{ctx}: {e}"))?;
-        if sev_rank > REQUIRES_EXPIRY_ABOVE {
+        // Fail closed: a rule id with no recognised severity cannot be shown to be <= MEDIUM.
+        let unrecognised = !severity_recognised(rule_id);
+        if sev_rank > REQUIRES_EXPIRY_ABOVE || unrecognised {
+            let why = if unrecognised {
+                "has no recognised severity, so it is treated as above MEDIUM"
+            } else {
+                "is above MEDIUM"
+            };
             // Python `!r` uses single quotes around the rule id.
             if until_norm.is_none() {
                 return Err(format!(
-                    "{ctx}: rule '{rule_id}' is above MEDIUM — 'until' date is required"
+                    "{ctx}: rule '{rule_id}' {why} — 'until' date is required"
                 ));
             }
             if reason.trim().is_empty() {
                 return Err(format!(
-                    "{ctx}: rule '{rule_id}' is above MEDIUM — non-empty 'reason' is required"
+                    "{ctx}: rule '{rule_id}' {why} — non-empty 'reason' is required"
                 ));
             }
         }
@@ -448,6 +480,61 @@ mod tests {
             run("{\"rule_id\":\"advisor/high/a\",\"file\":\"x.py\",\"reason\":\"r\"}\n"),
             g["err_high_no_until"].as_str().unwrap()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_string_until_is_rejected_not_treated_as_no_expiry() {
+        let dir = std::env::temp_dir().join(format!("advisor_supp_until_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("u.jsonl");
+        for until in ["20250101", "true", "[]", "{}"] {
+            std::fs::write(
+                &path,
+                format!(
+                    "{{\"rule_id\":\"advisor/low/a\",\"file\":\"x.py\",\"reason\":\"r\",\"until\":{until}}}\n"
+                ),
+            )
+            .unwrap();
+            let err = load_suppressions(&path).unwrap_err();
+            assert!(err.contains("invalid until="), "until={until}: {err}");
+        }
+        // null / "" mean no expiry (`suppressions --json` emits null), so they round-trip.
+        for until in ["null", "\"\""] {
+            std::fs::write(
+                &path,
+                format!(
+                    "{{\"rule_id\":\"advisor/low/a\",\"file\":\"x.py\",\"reason\":\"r\",\"until\":{until}}}\n"
+                ),
+            )
+            .unwrap();
+            let loaded = load_suppressions(&path).unwrap();
+            assert_eq!(loaded[0].until, None, "until={until}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unrecognised_severity_rule_needs_until_and_reason() {
+        let dir = std::env::temp_dir().join(format!("advisor_supp_unrec_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("r.jsonl");
+        let run = |line: &str| {
+            std::fs::write(&path, format!("{line}\n")).unwrap();
+            load_suppressions(&path)
+        };
+        // No until: a foreign rule id is not assumed to be <= MEDIUM, even with file_glob "**".
+        let err = run(r#"{"rule_id":"semgrep.xss","file_glob":"**","reason":"r"}"#).unwrap_err();
+        assert!(err.contains("'until' date is required"), "{err}");
+        let err =
+            run(r#"{"rule_id":"semgrep.xss","file":"x.py","until":"2999-01-01"}"#).unwrap_err();
+        assert!(err.contains("non-empty 'reason' is required"), "{err}");
+        // With both, it loads; a recognised LOW rule still needs neither.
+        assert!(
+            run(r#"{"rule_id":"semgrep.xss","file":"x.py","until":"2999-01-01","reason":"r"}"#)
+                .is_ok()
+        );
+        assert!(run(r#"{"rule_id":"advisor/low/a","file":"x.py"}"#).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

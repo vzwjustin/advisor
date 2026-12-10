@@ -97,9 +97,31 @@ fn is_int_token(s: &str) -> bool {
     !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()) && s != "-"
 }
 
-/// Split `path:line[:col[:end_col]]` into `(path, line, start_col, end_col)`.
-/// Mirrors `_parse_file_path`.
-fn parse_file_path(raw: &str) -> (String, Option<i64>, Option<i64>, Option<i64>) {
+/// `(path, line, start_col, end_col, end_line)` from [`parse_file_path`].
+type FileLoc = (String, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+
+/// A non-negative line number, with an optional GitHub-style `L` prefix.
+fn line_num(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('L').unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// An integer token, or an `L`-prefixed line number (`L42`).
+fn is_line_token(s: &str) -> bool {
+    is_int_token(s) || line_num(s).is_some()
+}
+
+fn parse_line_token(s: &str) -> Option<i64> {
+    s.strip_prefix('L').unwrap_or(s).parse().ok()
+}
+
+/// Split `path:line[:col[:end_col]]` (or `path:N-M`, `path:L42`) into
+/// `(path, line, start_col, end_col, end_line)`. Mirrors `_parse_file_path`,
+/// plus the range / `L` forms.
+fn parse_file_path(raw: &str) -> FileLoc {
     let stripped = raw.trim().trim_matches('`').trim_end();
     let stripped: String = stripped
         .chars()
@@ -119,19 +141,34 @@ fn parse_file_path(raw: &str) -> (String, Option<i64>, Option<i64>, Option<i64>)
     // Peel trailing non-numeric column-label segments (bounded by a numeric
     // line still being recoverable).
     while all_parts.len() > 2
-        && !is_int_token(&all_parts[all_parts.len() - 1])
-        && is_int_token(&all_parts[all_parts.len() - 2])
+        && !is_line_token(&all_parts[all_parts.len() - 1])
+        && is_line_token(&all_parts[all_parts.len() - 2])
     {
         all_parts.pop();
     }
     let mut trailing_numeric: Vec<i64> = Vec::new();
-    while all_parts.len() > 1 && is_int_token(&all_parts[all_parts.len() - 1]) {
-        if let Ok(n) = all_parts.pop().unwrap().parse::<i64>() {
-            trailing_numeric.push(n);
+    let mut end_line = None;
+    let range = if all_parts.len() > 1 {
+        all_parts
+            .last()
+            .and_then(|p| p.split_once('-'))
+            .and_then(|(a, b)| Some((line_num(a)?, line_num(b)?)))
+    } else {
+        None
+    };
+    if let Some((first, last)) = range {
+        all_parts.pop();
+        trailing_numeric.push(first);
+        end_line = Some(last.max(first));
+    } else {
+        while all_parts.len() > 1 && is_line_token(&all_parts[all_parts.len() - 1]) {
+            if let Some(n) = parse_line_token(&all_parts.pop().unwrap()) {
+                trailing_numeric.push(n);
+            }
         }
     }
     if trailing_numeric.is_empty() {
-        return (stripped, None, None, None);
+        return (stripped, None, None, None, None);
     }
     trailing_numeric.reverse();
     let line = Some(trailing_numeric[0]);
@@ -142,7 +179,13 @@ fn parse_file_path(raw: &str) -> (String, Option<i64>, Option<i64>, Option<i64>)
     } else {
         String::new()
     };
-    (format!("{drive_prefix}{path}"), line, start_col, end_col)
+    (
+        format!("{drive_prefix}{path}"),
+        line,
+        start_col,
+        end_col,
+        end_line,
+    )
 }
 
 /// Percent-encode a path for a SARIF `artifactLocation.uri`, preserving `/`.
@@ -185,12 +228,23 @@ fn sarif_abs_path(path: &Path) -> std::path::PathBuf {
     }
 }
 
+/// `file://` URI for an absolute POSIX-style path. A Windows drive path
+/// (`C:/repo`) gets the extra `/` (`file:///C:/repo`) and keeps its drive colon.
+fn file_uri(posix: &str) -> String {
+    match posix.as_bytes() {
+        [d, b':', ..] if d.is_ascii_alphabetic() => {
+            let (drive, rest) = posix.split_at(2);
+            format!("file:///{drive}{}", url_quote(rest))
+        }
+        _ => format!("file://{}", url_quote(posix)),
+    }
+}
+
 /// Build the `%SRCROOT%` `file://` URI with a trailing slash. Mirrors
 /// `_srcroot_uri` over `target_dir.resolve()` for an already-absolute path.
 fn srcroot_uri(target_dir: &Path) -> String {
     let abs = sarif_abs_path(target_dir);
-    let posix = abs.to_string_lossy().replace('\\', "/");
-    let uri = format!("file://{}", url_quote(&posix));
+    let uri = file_uri(&abs.to_string_lossy().replace('\\', "/"));
     if uri.ends_with('/') {
         uri
     } else {
@@ -198,42 +252,76 @@ fn srcroot_uri(target_dir: &Path) -> String {
     }
 }
 
-/// Resolve a finding path to POSIX-relative under `target_dir`. Mirrors
-/// `_resolve_relative` for the common relative-path case (absolute-path
-/// containment uses lexical resolution).
-fn resolve_relative(path: &str, target_dir: &Path) -> Result<String, String> {
+/// `path.canonicalize()` minus the Windows verbatim `\\?\C:\…` prefix (which
+/// would yield a bogus `file://` URI); `None` when the path does not exist.
+fn sarif_canonical(path: &Path) -> Option<std::path::PathBuf> {
+    let c = path.canonicalize().ok()?;
+    let plain = c
+        .to_string_lossy()
+        .strip_prefix(r"\\?\")
+        .filter(|r| r.as_bytes().get(1) == Some(&b':'))
+        .map(std::path::PathBuf::from);
+    Some(plain.unwrap_or(c))
+}
+
+/// `path` with `.`/`..` collapsed lexically; `None` when that leaves it
+/// non-absolute (Windows `C:/..` collapses to `.`), so it is never resolved
+/// against the current directory.
+fn normalized_absolute(path: &str) -> Option<std::path::PathBuf> {
+    let lexical = if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    };
+    let norm = std::path::PathBuf::from(crate::fs::posix_normpath(&lexical));
+    norm.is_absolute().then_some(norm)
+}
+
+/// Resolve a finding path to POSIX-relative under the target root. `roots` are
+/// the spellings of the root to try (lexical absolute, then symlink-resolved).
+/// `Ok(None)` means an absolute path that is not under any of them. Mirrors
+/// `_resolve_relative` for the common relative-path case.
+fn resolve_relative(path: &str, roots: &[std::path::PathBuf]) -> Result<Option<String>, String> {
     let p = Path::new(path);
+    let escapes = || {
+        format!(
+            "file_path {path:?} escapes target_dir {} via '..'; SARIF requires paths to resolve under %SRCROOT%",
+            roots[0].display()
+        )
+    };
     if p.is_absolute() {
-        let target_abs = sarif_abs_path(target_dir);
-        return match p.strip_prefix(&target_abs) {
-            Ok(rel) => Ok(rel.to_string_lossy().replace('\\', "/")),
-            Err(_) => Err(format!(
-                "file_path {path:?} is outside target_dir {}; SARIF requires paths to resolve under %SRCROOT%",
-                target_dir.display()
-            )),
+        // Collapse `.`/`..` first: `/repo/src/../lib.rs` stays inside the root,
+        // `/repo/../etc/x` lands outside it (Ok(None)).
+        let Some(norm) = normalized_absolute(path) else {
+            return Ok(None);
         };
+        // The finding may spell the root through a symlink (or the root may be
+        // given as one), so also try the path's real location.
+        let real = sarif_canonical(&norm);
+        for cand in std::iter::once(norm.as_path()).chain(real.as_deref()) {
+            for root in roots {
+                if let Ok(rel) = cand.strip_prefix(root) {
+                    return Ok(Some(rel.to_string_lossy().replace('\\', "/")));
+                }
+            }
+        }
+        return Ok(None);
     }
     // Windows-style relative path with backslashes.
     if path.contains('\\') {
         if path.split(['/', '\\']).any(|seg| seg == "..") {
-            return Err(format!(
-                "file_path {path:?} escapes target_dir {} via '..'; SARIF requires paths to resolve under %SRCROOT%",
-                target_dir.display()
-            ));
+            return Err(escapes());
         }
         let parts: Vec<&str> = path
             .split(['/', '\\'])
             .filter(|s| !s.is_empty() && *s != ".")
             .collect();
-        return Ok(parts.join("/"));
+        return Ok(Some(parts.join("/")));
     }
     if p.components().any(|c| c.as_os_str() == "..") {
-        return Err(format!(
-            "file_path {path:?} escapes target_dir {} via '..'; SARIF requires paths to resolve under %SRCROOT%",
-            target_dir.display()
-        ));
+        return Err(escapes());
     }
-    Ok(p.to_string_lossy().replace('\\', "/"))
+    Ok(Some(p.to_string_lossy().replace('\\', "/")))
 }
 
 fn rule_id_for(f: &Finding, prefix: &str) -> String {
@@ -255,12 +343,16 @@ pub fn findings_to_sarif(
     let mut rule_index_by_id: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     let mut results: Vec<Value> = Vec::new();
+    // Resolve the root once (Python `target_dir.resolve()`); keep the lexical
+    // spelling too so findings written through either form still match.
+    let target_real = sarif_canonical(target_dir).unwrap_or_else(|| sarif_abs_path(target_dir));
+    let roots = [sarif_abs_path(target_dir), target_real.clone()];
 
     for f in findings {
         if f.file_path.trim().is_empty() {
             continue;
         }
-        let (file_path, line, start_col, end_col) = parse_file_path(&f.file_path);
+        let (file_path, line, start_col, end_col, end_line) = parse_file_path(&f.file_path);
         if file_path.is_empty() || file_path == "." {
             continue;
         }
@@ -277,17 +369,41 @@ pub fn findings_to_sarif(
                 "properties": {"tags": [format!("severity:{}", f.severity.to_lowercase())]},
             }));
         }
-        let rel = resolve_relative(&file_path, target_dir)?;
-        let quoted = url_quote(&rel);
+        // An absolute path outside the root must not abort the whole document, nor
+        // leak into an uploaded SARIF: the result is kept (so the gate still sees
+        // its severity) with only the basename as its location, because Code
+        // Scanning rejects an upload that has a result without one.
+        let (quoted, in_root) = match resolve_relative(&file_path, &roots)? {
+            Some(rel) => (url_quote(&rel), true),
+            None => {
+                eprintln!(
+                    "warning: sarif: file_path {file_path:?} is outside target_dir {}; emitting only its basename as the location",
+                    roots[0].display()
+                );
+                let base = file_path
+                    .rsplit(['/', '\\'])
+                    .find(|s| !s.is_empty() && *s != "." && *s != "..")
+                    .unwrap_or("unknown");
+                (url_quote(base), false)
+            }
+        };
 
         let mut region = Map::new();
-        if let Some(l) = line {
-            region.insert("startLine".into(), json!(l.clamp(1, SARIF_INT_MAX)));
-            if let Some(c) = start_col {
-                region.insert("startColumn".into(), json!(c.clamp(1, SARIF_INT_MAX)));
+        // No region for an out-of-root result: its line belongs to a file we do not describe.
+        if let Some(l) = line.filter(|_| in_root) {
+            let start_line = l.clamp(1, SARIF_INT_MAX);
+            region.insert("startLine".into(), json!(start_line));
+            if let Some(e) = end_line {
+                region.insert("endLine".into(), json!(e.clamp(start_line, SARIF_INT_MAX)));
+            }
+            let start_column = start_col.map(|c| c.clamp(1, SARIF_INT_MAX));
+            if let Some(c) = start_column {
+                region.insert("startColumn".into(), json!(c));
             }
             if let Some(c) = end_col {
-                region.insert("endColumn".into(), json!(c.clamp(1, SARIF_INT_MAX)));
+                // endColumn must not precede startColumn (`a.rs:5:9:3`).
+                let c = c.clamp(1, SARIF_INT_MAX).max(start_column.unwrap_or(1));
+                region.insert("endColumn".into(), json!(c));
             }
         }
 
@@ -304,8 +420,14 @@ pub fn findings_to_sarif(
             None => "?".to_string(),
             Some(l) => l.to_string(),
         };
+        // Out-of-root: hash the full path so distinct files with one basename stay distinct.
+        let fingerprint_path = if in_root {
+            quoted.clone()
+        } else {
+            file_path.replace('\\', "/")
+        };
         let mut hasher = Sha1::new();
-        hasher.update(format!("{rule_id}|{quoted}|{line_tok}").as_bytes());
+        hasher.update(format!("{rule_id}|{fingerprint_path}|{line_tok}").as_bytes());
         let digest = hasher.finalize();
         let mut head = [0u8; 8];
         head.copy_from_slice(&digest[..8]);
@@ -322,15 +444,24 @@ pub fn findings_to_sarif(
             );
         }
 
-        results.push(json!({
-            "ruleId": rule_id,
-            "ruleIndex": rule_index_by_id[&rule_id],
-            "level": level_for(&f.severity),
-            "message": {"text": strip_controls(if f.description.is_empty() { "advisor finding" } else { &f.description }, true)},
-            "locations": [{"physicalLocation": Value::Object(physical)}],
-            "partialFingerprints": {"primaryLocationLineHash": fingerprint},
-            "properties": Value::Object(props),
-        }));
+        let mut result = Map::new();
+        result.insert("ruleId".into(), json!(rule_id));
+        result.insert("ruleIndex".into(), json!(rule_index_by_id[&rule_id]));
+        result.insert("level".into(), json!(level_for(&f.severity)));
+        result.insert(
+            "message".into(),
+            json!({"text": strip_controls(if f.description.is_empty() { "advisor finding" } else { &f.description }, true)}),
+        );
+        result.insert(
+            "locations".into(),
+            json!([{"physicalLocation": Value::Object(physical)}]),
+        );
+        result.insert(
+            "partialFingerprints".into(),
+            json!({"primaryLocationLineHash": fingerprint}),
+        );
+        result.insert("properties".into(), Value::Object(props));
+        results.push(Value::Object(result));
     }
 
     Ok(json!({
@@ -344,7 +475,7 @@ pub fn findings_to_sarif(
                 "rules": rules,
                 "properties": {"advisor_schema_version": SCHEMA_VERSION},
             }},
-            "originalUriBaseIds": {"%SRCROOT%": {"uri": srcroot_uri(target_dir)}},
+            "originalUriBaseIds": {"%SRCROOT%": {"uri": srcroot_uri(&target_real)}},
             "results": results,
         }],
     }))
@@ -369,17 +500,23 @@ pub fn fail_on_rank(threshold: &str) -> Option<u8> {
 }
 
 /// Severity rank of one SARIF result. Prefers advisor's own
-/// `properties.severity`; falls back to the SARIF `level`, which is lossy
-/// (CRITICAL and HIGH both emit `error`).
+/// `properties.severity` (advisor's literal `UNKNOWN` ranks highest, like
+/// `audit --fail-on`); falls back to the SARIF `level`, which is lossy
+/// (CRITICAL and HIGH both emit `error`). Any other unrecognised string comes
+/// from a third-party tool and also falls back to `level`.
 fn gate_rank(result: &Map<String, Value>) -> u8 {
     let advisor_severity = result
         .get("properties")
         .and_then(Value::as_object)
         .and_then(|p| p.get("severity"))
-        .and_then(Value::as_str)
-        .and_then(fail_on_rank);
-    if let Some(rank) = advisor_severity {
-        return rank;
+        .and_then(Value::as_str);
+    if let Some(sev) = advisor_severity {
+        if sev.trim().eq_ignore_ascii_case("unknown") {
+            return u8::MAX;
+        }
+        if let Some(rank) = fail_on_rank(sev) {
+            return rank;
+        }
     }
     match result.get("level") {
         Some(Value::String(level)) => match level.as_str() {
@@ -393,18 +530,21 @@ fn gate_rank(result: &Map<String, Value>) -> u8 {
     }
 }
 
-/// True when any result in a SARIF document meets or exceeds `gate`.
-/// Malformed shapes (non-array `runs`/`results`, non-object results) are
-/// skipped rather than treated as errors.
-pub fn sarif_gate_tripped(doc: &Value, gate: u8) -> bool {
-    doc.get("runs")
+/// True when any result in a SARIF document meets or exceeds `gate`. `Err`
+/// when the document has no `runs` array, i.e. is not SARIF at all (`{}`, `[]`).
+/// Malformed individual runs/results (non-array `results`, non-object results)
+/// are skipped rather than treated as errors.
+pub fn sarif_gate_tripped(doc: &Value, gate: u8) -> Result<bool, &'static str> {
+    let runs = doc
+        .get("runs")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .ok_or("not a SARIF document (no \"runs\" array)")?;
+    Ok(runs
+        .iter()
         .filter_map(|run| run.get("results").and_then(Value::as_array))
         .flatten()
         .filter_map(Value::as_object)
-        .any(|result| gate_rank(result) >= gate)
+        .any(|result| gate_rank(result) >= gate))
 }
 
 #[cfg(test)]
@@ -418,35 +558,90 @@ mod tests {
             {"level": "note"}
         ]}]});
         // Advisor severity (MEDIUM) wins over the SARIF level (error).
-        assert!(sarif_gate_tripped(&doc, fail_on_rank("medium").unwrap()));
-        assert!(!sarif_gate_tripped(&doc, fail_on_rank("high").unwrap()));
+        assert_eq!(
+            sarif_gate_tripped(&doc, fail_on_rank("medium").unwrap()),
+            Ok(true)
+        );
+        assert_eq!(
+            sarif_gate_tripped(&doc, fail_on_rank("high").unwrap()),
+            Ok(false)
+        );
         // Third-party SARIF: `error` maps to high, never critical.
         let third_party = json!({"runs": [{"results": [{"level": "error"}]}]});
-        assert!(sarif_gate_tripped(
-            &third_party,
-            fail_on_rank("high").unwrap()
-        ));
-        assert!(!sarif_gate_tripped(
-            &third_party,
-            fail_on_rank("critical").unwrap()
-        ));
+        assert_eq!(
+            sarif_gate_tripped(&third_party, fail_on_rank("high").unwrap()),
+            Ok(true)
+        );
+        assert_eq!(
+            sarif_gate_tripped(&third_party, fail_on_rank("critical").unwrap()),
+            Ok(false)
+        );
         // Missing level defaults to warning (medium).
         let no_level = json!({"runs": [{"results": [{}]}]});
-        assert!(sarif_gate_tripped(
-            &no_level,
-            fail_on_rank("medium").unwrap()
-        ));
-        // Hostile shapes are skipped, not fatal.
+        assert_eq!(
+            sarif_gate_tripped(&no_level, fail_on_rank("medium").unwrap()),
+            Ok(true)
+        );
+        // Hostile run/result shapes inside a SARIF doc are skipped, not fatal.
         for bad in [
-            json!({"runs": {"results": []}}),
             json!({"runs": [{"results": 5}]}),
             json!({"runs": [{"results": ["x", {"properties": 1, "level": 7}]}]}),
-            json!([1, 2]),
+            json!({"runs": [1, "x"]}),
         ] {
-            assert!(!sarif_gate_tripped(&bad, fail_on_rank("critical").unwrap()));
+            assert_eq!(
+                sarif_gate_tripped(&bad, fail_on_rank("critical").unwrap()),
+                Ok(false)
+            );
         }
         assert_eq!(fail_on_rank("never"), None);
         assert_eq!(fail_on_rank(" HIGH "), Some(3));
+    }
+
+    #[test]
+    fn sarif_gate_rejects_json_that_is_not_sarif() {
+        let gate = fail_on_rank("critical").unwrap();
+        for not_sarif in [
+            json!({}),
+            json!([]),
+            json!([1, 2]),
+            json!({"runs": {"results": []}}),
+            json!({"runs": null}),
+            json!("sarif"),
+        ] {
+            assert!(sarif_gate_tripped(&not_sarif, gate).is_err(), "{not_sarif}");
+        }
+        // A real document with zero runs is valid SARIF and simply does not trip.
+        assert_eq!(sarif_gate_tripped(&json!({"runs": []}), gate), Ok(false));
+    }
+
+    #[test]
+    fn sarif_gate_ranks_unrecognised_advisor_severity_as_highest() {
+        // `audit --fail-on` ranks UNKNOWN 99; the gate must agree even though SARIF
+        // emits level `warning` for it.
+        let doc = json!({"runs": [{"results": [
+            {"properties": {"severity": "UNKNOWN"}, "level": "warning"}
+        ]}]});
+        let high = fail_on_rank("high").unwrap();
+        assert_eq!(sarif_gate_tripped(&doc, high), Ok(true));
+        assert_eq!(
+            sarif_gate_tripped(&doc, fail_on_rank("critical").unwrap()),
+            Ok(true)
+        );
+        // Third-party tools may put anything in properties.severity: only the literal
+        // UNKNOWN is special, anything else unrecognised falls back to `level`.
+        let third_party = json!({"runs": [{"results": [
+            {"properties": {"severity": "moderate"}, "level": "warning"},
+            {"properties": {"severity": "info"}, "level": "note"}
+        ]}]});
+        assert_eq!(
+            sarif_gate_tripped(&third_party, fail_on_rank("critical").unwrap()),
+            Ok(false)
+        );
+        assert_eq!(sarif_gate_tripped(&third_party, high), Ok(false));
+        assert_eq!(
+            sarif_gate_tripped(&third_party, fail_on_rank("medium").unwrap()),
+            Ok(true)
+        );
     }
 
     // Reference values captured from the Python implementation.
@@ -480,13 +675,177 @@ mod tests {
     fn parse_file_path_matches_python() {
         let g = golden();
         for (raw, expected) in g["parse_file_path"].as_object().unwrap() {
-            let (path, line, sc, ec) = parse_file_path(raw);
+            let (path, line, sc, ec, end_line) = parse_file_path(raw);
             let exp = expected.as_array().unwrap();
             assert_eq!(Value::from(path), exp[0], "raw={raw:?}");
             let to_opt = |v: Option<i64>| v.map(Value::from).unwrap_or(Value::Null);
             assert_eq!(to_opt(line), exp[1], "raw={raw:?} line");
             assert_eq!(to_opt(sc), exp[2], "raw={raw:?} start_col");
             assert_eq!(to_opt(ec), exp[3], "raw={raw:?} end_col");
+            assert_eq!(end_line, None, "raw={raw:?} end_line");
+        }
+    }
+
+    #[test]
+    fn parse_file_path_accepts_line_ranges_and_l_prefix() {
+        let p = |raw: &str| parse_file_path(raw);
+        let loc = |path: &str, l, sc, ec, el| (path.to_string(), l, sc, ec, el);
+        assert_eq!(
+            p("src/a.rs:10-20"),
+            loc("src/a.rs", Some(10), None, None, Some(20))
+        );
+        assert_eq!(
+            p("src/a.rs:L10-L20"),
+            loc("src/a.rs", Some(10), None, None, Some(20))
+        );
+        // A reversed range never yields endLine < startLine.
+        assert_eq!(
+            p("src/a.rs:20-10"),
+            loc("src/a.rs", Some(20), None, None, Some(20))
+        );
+        assert_eq!(
+            p("src/a.rs:L42"),
+            loc("src/a.rs", Some(42), None, None, None)
+        );
+        assert_eq!(
+            p("src/a.rs:L42:5"),
+            loc("src/a.rs", Some(42), Some(5), None, None)
+        );
+        assert_eq!(
+            p("C:\\src\\a.py:L7"),
+            loc("C:\\src\\a.py", Some(7), None, None, None)
+        );
+        // Not a line spec: path stays whole.
+        assert_eq!(p("src/a-b.rs"), loc("src/a-b.rs", None, None, None, None));
+        assert_eq!(p("src/a.rs:Lx"), loc("src/a.rs:Lx", None, None, None, None));
+        assert_eq!(p("src/a.rs:L"), loc("src/a.rs:L", None, None, None, None));
+    }
+
+    #[test]
+    fn range_and_l_prefix_reach_the_sarif_region() {
+        let f = |fp: &str| Finding {
+            file_path: fp.into(),
+            severity: "LOW".into(),
+            description: "d".into(),
+            evidence: String::new(),
+            fix: String::new(),
+            rule_id: None,
+            expected_vs_actual: String::new(),
+        };
+        let doc = findings_to_sarif(
+            &[f("src/a.rs:10-20"), f("src/b.rs:L42"), f("src/c.rs:5:9:3")],
+            "t",
+            Path::new("/repo"),
+            "advisor",
+        )
+        .unwrap();
+        let res = &doc["runs"][0]["results"];
+        let loc = |i: usize| &res[i]["locations"][0]["physicalLocation"];
+        assert_eq!(loc(0)["artifactLocation"]["uri"], "src/a.rs");
+        assert_eq!(loc(0)["region"]["startLine"], 10);
+        assert_eq!(loc(0)["region"]["endLine"], 20);
+        assert_eq!(loc(1)["artifactLocation"]["uri"], "src/b.rs");
+        assert_eq!(loc(1)["region"]["startLine"], 42);
+        // endColumn is never left before startColumn.
+        assert_eq!(loc(2)["region"]["startColumn"], 9);
+        assert_eq!(loc(2)["region"]["endColumn"], 9);
+    }
+
+    #[test]
+    fn windows_drive_srcroot_uri_keeps_drive_colon() {
+        assert_eq!(file_uri("C:/repo"), "file:///C:/repo");
+        assert_eq!(file_uri("/repo"), "file:///repo");
+        assert_eq!(file_uri("/a b/c"), "file:///a%20b/c");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_canonical_target_and_outside_path_do_not_abort_the_document() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(real.join("src")).unwrap();
+        std::fs::write(real.join("src/a.rs"), "").unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let f = |fp: &str| Finding {
+            file_path: fp.into(),
+            severity: "LOW".into(),
+            description: "d".into(),
+            evidence: String::new(),
+            fix: String::new(),
+            rule_id: None,
+            expected_vs_actual: String::new(),
+        };
+        let real_abs = real.canonicalize().unwrap().join("src/a.rs");
+        let outside = "/definitely/not/under/the/root.rs:3";
+        let doc = findings_to_sarif(
+            &[
+                f(real_abs.to_str().unwrap()),
+                f(link.join("src/a.rs").to_str().unwrap()),
+                f(outside),
+            ],
+            "t",
+            &link,
+            "advisor",
+        )
+        .expect("one outside path must not abort the whole write");
+        let res = &doc["runs"][0]["results"];
+        let uri = |i: usize| &res[i]["locations"][0]["physicalLocation"]["artifactLocation"];
+        assert_eq!(uri(0)["uri"], "src/a.rs");
+        assert_eq!(uri(0)["uriBaseId"], "%SRCROOT%");
+        assert_eq!(uri(1)["uri"], "src/a.rs");
+        // Outside path: the result is kept (the gate still sees it) with a minimal
+        // location (Code Scanning needs one): the basename only, no region, and
+        // none of the absolute path's parent directories.
+        assert_eq!(res[2]["properties"]["severity"], "LOW");
+        assert_eq!(uri(2)["uri"], "root.rs");
+        assert_eq!(uri(2)["uriBaseId"], "%SRCROOT%");
+        assert!(
+            res[2]["locations"][0]["physicalLocation"]
+                .get("region")
+                .is_none()
+        );
+        let text = doc.to_string();
+        assert!(
+            !text.contains("definitely") && !text.contains("under"),
+            "{text}"
+        );
+        // `..` that stays inside the root is normalised, not rejected.
+        let real_root = real.canonicalize().unwrap();
+        let inside = format!("{}/src/../src/a.rs:7", real_root.display());
+        let doc = findings_to_sarif(&[f(&inside)], "t", &link, "advisor").unwrap();
+        let loc = &doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
+        assert_eq!(loc["artifactLocation"]["uri"], "src/a.rs");
+        assert_eq!(loc["region"]["startLine"], 7);
+        // `..` that climbs out of the root takes the outside-path route (no abort, basename only).
+        let escape = format!("{}/../../etc/passwd", real_root.display());
+        let doc = findings_to_sarif(&[f(&escape)], "t", &link, "advisor").unwrap();
+        let loc = &doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
+        assert_eq!(loc["artifactLocation"]["uri"], "passwd");
+        assert!(!doc.to_string().contains("etc/passwd"));
+    }
+
+    #[test]
+    fn normalized_absolute_collapses_dots_and_never_returns_a_relative_path() {
+        use std::path::PathBuf;
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                normalized_absolute("/repo/src/../lib.rs"),
+                Some(PathBuf::from("/repo/lib.rs"))
+            );
+            assert_eq!(normalized_absolute("/repo/../.."), Some(PathBuf::from("/")));
+        }
+        // Windows: collapsing past the drive leaves a relative path, which must
+        // not be resolved against the current directory.
+        #[cfg(windows)]
+        {
+            assert_eq!(normalized_absolute("C:/repo/../../x"), None);
+            assert_eq!(normalized_absolute("C:\\.."), None);
+            assert_eq!(
+                normalized_absolute("C:\\repo\\src\\..\\a.rs"),
+                Some(PathBuf::from("C:/repo/a.rs"))
+            );
         }
     }
 
