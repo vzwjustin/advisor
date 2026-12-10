@@ -26,7 +26,9 @@ static RUNNER_MENTION_RE: LazyLock<Regex> =
 static CONTEXT_PRESSURE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)CONTEXT_PRESSURE").expect("context-pressure regex"));
 static PROTOCOL_VIOLATION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?mi)^\s*PROTOCOL_VIOLATION\s*:\s*[^\n]*").expect("protocol regex")
+    // `SCOPE NOTE:` is the current prompt's tag; `PROTOCOL_VIOLATION:` is the
+    // tag used up to 0.9.0, still matched so older transcripts audit the same way.
+    Regex::new(r"(?mi)^\s*(?:SCOPE NOTE|PROTOCOL_VIOLATION)\s*:\s*[^\n]*").expect("protocol regex")
 });
 static HANDOFF_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"##\s+Handoff\s+from\s+runner-\d+").expect("handoff regex"));
@@ -510,7 +512,7 @@ pub fn format_audit_report(report: &AuditReport) -> String {
     lines.push(String::new());
 
     // Protocol violations
-    lines.push("## PROTOCOL_VIOLATION strings".to_string());
+    lines.push("## Scope notes (SCOPE NOTE / PROTOCOL_VIOLATION lines)".to_string());
     if !report.protocol_violations.is_empty() {
         for v in &report.protocol_violations {
             lines.push(format!("- {v}"));
@@ -520,7 +522,7 @@ pub fn format_audit_report(report: &AuditReport) -> String {
                 "- … (truncated at {PROTOCOL_VIOLATION_CAP}; transcript contains additional matches)"
             ));
         }
-        lines.push("- _Tip: every PROTOCOL_VIOLATION is a near-miss the advisor self-flagged — read the surrounding transcript to see what the advisor was about to do and why it stopped. Recurring violations of the same shape suggest a prompt change._".to_string());
+        lines.push("- _Tip: every scope note is a near-miss the advisor self-flagged — read the surrounding transcript to see what the advisor was about to do and why it stopped. Recurring notes of the same shape suggest a prompt change._".to_string());
     } else {
         lines.push("- (none)".to_string());
     }
@@ -555,6 +557,17 @@ mod tests {
     use super::*;
 
     const TRANSCRIPT: &str = "\nSendMessage(to='runner-2', message='dispatch')\n## Fix assignment (fix 1 of 2)\nSendMessage(to='runner-2', message='dispatch')\n## Fix assignment (fix 2 of 2)\nSendMessage(to='runner-2', message='dispatch')\n## Fix assignment (fix 3 of 2)\nrunner-2 says CONTEXT_PRESSURE now\n## Handoff from runner-2\nSendMessage(to='runner-3', message='dispatch')\n## Fix assignment (fix 1 of 3)\nPROTOCOL_VIOLATION: almost violated scope rule\n\n### Finding 1\n- **File**: `src/auth.py:10`\n- **Severity**: HIGH\n- **Description**: real in-batch issue\n- **Evidence**: ev\n- **Fix**: fx\n\n### Finding 2\n- **File**: `other/drift.py:5`\n- **Severity**: LOW\n- **Description**: out of batch\n- **Evidence**: ev2\n- **Fix**: fx2\n\n```\nPROTOCOL_VIOLATION: this is quoted inside a fence and must be ignored\n```\n";
+
+    #[test]
+    fn scope_notes_match_new_and_legacy_tags() {
+        let t =
+            "SCOPE NOTE: runner-2 at cap=5\nPROTOCOL_VIOLATION: legacy tag\nscope notes are fine\n";
+        let (lines, truncated) = audit_protocol_violations(t);
+        assert!(!truncated);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("SCOPE NOTE:")));
+        assert!(lines.iter().any(|l| l.starts_with("PROTOCOL_VIOLATION:")));
+    }
 
     fn checkpoint() -> AuditCheckpoint {
         AuditCheckpoint {
