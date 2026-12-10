@@ -1465,16 +1465,10 @@ fn cmd_plan(args: PlanArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Read the first `CONTENT_SCAN_LIMIT` characters of a file for keyword scanning.
+/// Read a file's head and tail for keyword scanning (never the whole file).
 /// Mirrors `advisor._fs.read_head` (best-effort; errors → empty).
 fn read_head(path: &str) -> Option<String> {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let s = String::from_utf8_lossy(&bytes);
-            Some(s.chars().take(rank::CONTENT_SCAN_LIMIT).collect())
-        }
-        Err(_) => Some(String::new()),
-    }
+    rank::read_scan_content(path)
 }
 
 /// Recursively discover files under `target` whose filename matches any
@@ -3690,11 +3684,28 @@ fn format_live_event_line(ev: &serde_json::Value) -> String {
         .map(|o| !o.is_empty())
         .unwrap_or(false)
     {
-        serde_json::to_string(&data_payload).unwrap_or_default()
+        // serde escapes C0 controls but not U+0080-U+009F, which some terminals act on.
+        advisor::jsonutil::ensure_ascii(&serde_json::to_string(&data_payload).unwrap_or_default())
     } else {
         String::new()
     };
     format!("{ts} {kind} {data_str}").trim_end().to_string()
+}
+
+#[cfg(test)]
+mod live_data_c1_tests {
+    use super::format_live_event_line;
+
+    #[test]
+    fn c1_controls_in_event_data_are_escaped() {
+        let ev = serde_json::json!({"ts": "t", "kind": "k", "data": {"x": "\u{9d}52;c;AA==\u{9c} \u{9b}2J"}});
+        let line = format_live_event_line(&ev);
+        assert!(
+            !line.chars().any(|c| ('\u{80}'..='\u{9f}').contains(&c)),
+            "{line:?}"
+        );
+        assert!(line.contains("\\u009d"), "{line:?}");
+    }
 }
 
 #[cfg(test)]
@@ -3920,9 +3931,9 @@ struct PromptArgs {
 
 /// `--context` text for `prompt STEP`. `verify` reads its findings from stdin
 /// and does not use the context, so `--context -` must not drain stdin first.
-fn prompt_context(step: &str, raw: Option<&str>) -> String {
+fn prompt_context(step: &str, raw: Option<&str>) -> Result<String, String> {
     if step == "verify" && raw == Some("-") {
-        return String::new();
+        return Ok(String::new());
     }
     advisor::config::resolve_cli_context(raw)
 }
@@ -3944,10 +3955,10 @@ mod prompt_stdin_tests {
     #[test]
     fn verify_does_not_take_stdin_for_the_context() {
         // Would block reading the test process's stdin if it were resolved.
-        assert_eq!(prompt_context("verify", Some("-")), "");
-        assert_eq!(prompt_context("verify", Some("text")), "text");
-        assert_eq!(prompt_context("advisor", Some("text")), "text");
-        assert_eq!(prompt_context("advisor", None), "");
+        assert_eq!(prompt_context("verify", Some("-")).unwrap(), "");
+        assert_eq!(prompt_context("verify", Some("text")).unwrap(), "text");
+        assert_eq!(prompt_context("advisor", Some("text")).unwrap(), "text");
+        assert_eq!(prompt_context("advisor", None).unwrap(), "");
     }
 
     #[test]
@@ -3972,7 +3983,13 @@ fn cmd_prompt(args: PromptArgs) -> ExitCode {
         inp.preset = Some(p.to_string());
     }
     inp.file_types = args.file_types.clone();
-    inp.context = prompt_context(&args.step, args.context.as_deref());
+    inp.context = match prompt_context(&args.step, args.context.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("✗ {e}");
+            return ExitCode::from(2);
+        }
+    };
     let cfg = default_team_config(inp);
 
     let text = match args.step.as_str() {
@@ -4319,7 +4336,7 @@ mod tests {
     #[test]
     fn prompt_accepts_context_flag() {
         let mut inp = TeamConfigInput::new(".");
-        inp.context = advisor::config::resolve_cli_context(Some("find security bugs"));
+        inp.context = advisor::config::resolve_cli_context(Some("find security bugs")).unwrap();
         let cfg = default_team_config(inp);
         let text = build_advisor_prompt(&cfg, "");
         assert!(text.contains("find security bugs"));

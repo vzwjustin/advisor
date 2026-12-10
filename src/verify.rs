@@ -303,6 +303,10 @@ fn parse_blocks(text: &str) -> Vec<Finding> {
     let lines: Vec<&str> = text.split('\n').collect();
     // runs_after[i]: for a fence line i, how many later lines are fence runs of
     // the same char at least as long. Lengths are capped so this stays linear.
+    // shortcut: runs over 64 compare as equal (exact only for fences of 64 or
+    // fewer), and the count is parity-based, so two unterminated stray fences
+    // pair up and a lone fence line inside a later fence of the other kind is
+    // counted. Both are rare and need a forward simulation to fix exactly.
     const LEN_CAP: usize = 64;
     let mut runs_after = vec![0usize; lines.len()];
     let mut seen = [[0usize; LEN_CAP + 1]; 2];

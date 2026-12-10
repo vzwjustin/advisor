@@ -19,6 +19,9 @@ use crate::models::RankedFile;
 /// Bytes (characters) scanned per file for keyword matching (`CONTENT_SCAN_LIMIT`).
 pub const CONTENT_SCAN_LIMIT: usize = 1024;
 
+/// Trailing characters of a large file that [`score_file`] also scans.
+const TAIL_EXTRA: usize = 256;
+
 /// Filename for project-local ignore rules (`ADVISORIGNORE_FILENAME`).
 pub const ADVISORIGNORE_FILENAME: &str = ".advisorignore";
 
@@ -487,7 +490,6 @@ fn is_word(c: char) -> bool {
 fn score_file(path: &str, content: &str, keyword_list: &[KeywordEntry]) -> (i64, Vec<String>) {
     // combined = path[:256] + content[:CONTENT_SCAN_LIMIT]; large files also
     // append a trailing window so late-file auth keywords are not missed.
-    const TAIL_EXTRA: usize = 256;
     let content_chars: Vec<char> = content.chars().collect();
     let mut combined: Vec<char> = path.chars().take(256).collect();
     combined.push(' ');
@@ -685,6 +687,51 @@ fn history_count_for(file_path: &str, history_counts: &HashMap<String, i64>) -> 
 /// empty). Mirrors Python's `read_fn` parameter.
 pub type ReadFn<'a> = dyn Fn(&str) -> Option<String> + 'a;
 
+/// Read a file for ranking without loading it whole: the first
+/// `CONTENT_SCAN_LIMIT` characters and, for a larger file, a newline plus the
+/// last `TAIL_EXTRA` characters, so [`score_file`]'s tail window is reachable.
+/// Best-effort: any error yields an empty string. Shared by the CLI and the
+/// dashboard so both rank a file the same way.
+pub fn read_scan_content(path: &str) -> Option<String> {
+    Some(read_scan_content_inner(path).unwrap_or_default())
+}
+
+fn read_scan_content_inner(path: &str) -> std::io::Result<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    // UTF-8 uses at most 4 bytes per character.
+    const HEAD_BYTES: u64 = (CONTENT_SCAN_LIMIT * 4) as u64;
+    const TAIL_BYTES: u64 = (TAIL_EXTRA * 4) as u64;
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    // A file this small is read whole (<= 5 KiB), so head and tail cannot leave a gap.
+    let whole = size <= HEAD_BYTES + TAIL_BYTES;
+    let mut buf = Vec::new();
+    (&mut file)
+        .take(if whole {
+            HEAD_BYTES + TAIL_BYTES
+        } else {
+            HEAD_BYTES
+        })
+        .read_to_end(&mut buf)?;
+    let head = String::from_utf8_lossy(&buf);
+    if whole {
+        return Ok(head.into_owned());
+    }
+    let mut out: String = head.chars().take(CONTENT_SCAN_LIMIT).collect();
+    file.seek(SeekFrom::Start(size - TAIL_BYTES))?;
+    let mut tail = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut tail)?;
+    // The seek may land mid-character: drop leading UTF-8 continuation bytes.
+    let skip = tail.iter().take_while(|b| **b & 0xC0 == 0x80).count();
+    let tail = String::from_utf8_lossy(&tail[skip..]);
+    out.push('\n');
+    out.extend(
+        tail.chars()
+            .skip(tail.chars().count().saturating_sub(TAIL_EXTRA)),
+    );
+    Ok(out)
+}
+
 /// Rank files by vulnerability likelihood, highest priority first. Mirrors
 /// `rank_files` (serial reads — the Python thread pool is a perf detail that
 /// does not affect output ordering).
@@ -771,12 +818,9 @@ fn rank_files_inner(
         {
             continue;
         }
-        if matches_compiled(fp, &matchers)
-            || target_base
-                .as_ref()
-                .and_then(|base| relative_to_base_for_ignore(fp, base))
-                .is_some_and(|rel| matches_compiled(&rel, &matchers))
-        {
+        // Like the skip-dir check, match inside the scan root: `lib/` or `tmp/`
+        // must not ignore every file of a repo checked out under /var/lib or /tmp.
+        if matches_compiled(&scan_path, &matchers) {
             continue;
         }
         kept.push((fp, scan_path));
@@ -901,30 +945,40 @@ pub fn rank_to_prompt(ranked: &[RankedFile], top_n: usize) -> String {
 /// Load ignore patterns from a `.advisorignore` file in `base_dir`, or an empty
 /// list if absent. Mirrors `load_advisorignore`.
 pub fn load_advisorignore(base_dir: &str) -> Vec<String> {
-    let path = std::path::Path::new(base_dir).join(ADVISORIGNORE_FILENAME);
-    let meta = match std::fs::metadata(&path) {
-        Ok(m) => m,
-        Err(_) => return Vec::new(), // missing file is expected; no warning
-    };
-    if meta.len() > ADVISORIGNORE_MAX_BYTES {
-        eprintln!(
-            "{}: {} bytes (>{}); refusing to load — treating as no ignore patterns",
-            path.display(),
-            meta.len(),
-            ADVISORIGNORE_MAX_BYTES
-        );
-        return Vec::new();
-    }
-    let raw = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(exc) => {
+    use std::io::Read as _;
+    // The project root may itself be a symlink; only the `.advisorignore` entry is untrusted.
+    let base = std::fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.into());
+    let path = base.join(ADVISORIGNORE_FILENAME);
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => {
+            // A symlink, FIFO or device in a reviewed repo must not be followed or read.
             eprintln!(
-                "could not read {}: {exc}; treating as no ignore patterns",
+                "{}: not a regular file; refusing to load — treating as no ignore patterns",
                 path.display()
             );
             return Vec::new();
         }
-    };
+        Err(_) => return Vec::new(), // missing file is expected; no warning
+    }
+    let mut raw = Vec::new();
+    let read = crate::fs::open_read_nofollow(&path)
+        .and_then(|f| f.take(ADVISORIGNORE_MAX_BYTES + 1).read_to_end(&mut raw));
+    if let Err(exc) = read {
+        eprintln!(
+            "could not read {}: {exc}; treating as no ignore patterns",
+            path.display()
+        );
+        return Vec::new();
+    }
+    if raw.len() as u64 > ADVISORIGNORE_MAX_BYTES {
+        eprintln!(
+            "{}: over {} bytes; refusing to load — treating as no ignore patterns",
+            path.display(),
+            ADVISORIGNORE_MAX_BYTES
+        );
+        return Vec::new();
+    }
     // utf-8-sig: strip a leading BOM if present.
     let text = String::from_utf8_lossy(&raw);
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
@@ -1275,9 +1329,12 @@ fn matches_compiled(file_path: &str, matchers: &[Matcher]) -> bool {
     let path_str = file_path.replace('\\', "/");
     let parts = path_parts(&path_str);
     let name = path_name(&path_str);
+    // Directory components only: a `logs/` rule must not ignore a file named `logs`,
+    // and a `.github` rule must cover files under that directory (gitignore semantics).
+    let dirs = &parts[..parts.len().saturating_sub(1)];
     for m in matchers {
         if let Some(re) = &m.dir_re {
-            if parts.iter().any(|p| re.is_match(p)) {
+            if dirs.iter().any(|p| re.is_match(p)) {
                 return true;
             }
             continue;
@@ -1289,7 +1346,7 @@ fn matches_compiled(file_path: &str, matchers: &[Matcher]) -> bool {
             continue;
         }
         if let Some(re) = &m.filename_re {
-            if re.is_match(name) {
+            if re.is_match(name) || dirs.iter().any(|p| re.is_match(p)) {
                 return true;
             }
         }
@@ -1615,6 +1672,41 @@ mod scan_root_tests {
             .unwrap();
         assert!(src.priority > test.priority || test.priority == 1);
     }
+
+    #[test]
+    fn ignore_rules_apply_inside_the_scan_root_not_to_its_checkout_location() {
+        for dir in ["lib", "tmp", "build"] {
+            for pattern in [format!("{dir}/"), dir.to_string()] {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = tmp.path().join(dir).join("proj");
+                std::fs::create_dir_all(root.join("src")).unwrap();
+                let canon = root.canonicalize().unwrap();
+                let files: Vec<String> = ["src/a.py".to_string(), format!("{dir}/x.py")]
+                    .iter()
+                    .map(|f| canon.join(f).to_string_lossy().into_owned())
+                    .collect();
+                let ranked = rank_files_with_base(
+                    &files,
+                    None,
+                    std::slice::from_ref(&pattern),
+                    None,
+                    None,
+                    None,
+                    90,
+                    &root,
+                );
+                let got = paths(&ranked);
+                assert!(
+                    got.iter().any(|p| p.ends_with("src/a.py")),
+                    "{pattern}: {got:?}"
+                );
+                assert!(
+                    !got.iter().any(|p| p.ends_with("/x.py")),
+                    "{pattern}: {got:?}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1632,5 +1724,158 @@ mod ignore_dir_pattern_tests {
         assert!(!matches_compiled("docs/keep/k.py", &m));
         assert!(!matches_compiled("docs/generated/k.py", &m));
         assert!(!matches_compiled("src/docs/gen/x.py", &m));
+    }
+
+    #[test]
+    fn dotted_names_cover_their_directory_and_dir_rules_skip_plain_files() {
+        for pat in [".github", ".cache", "conf.d"] {
+            let m = compile_ignore_patterns(&[pat.to_string()]);
+            assert!(matches_compiled(&format!("{pat}/x.yml"), &m), "{pat}");
+            assert!(matches_compiled(&format!("a/{pat}/b/x.yml"), &m), "{pat}");
+            assert!(matches_compiled(&format!("a/{pat}"), &m), "{pat}");
+        }
+        let m = compile_ignore_patterns(&["logs/".to_string()]);
+        assert!(matches_compiled("logs/a.py", &m));
+        assert!(matches_compiled("src/logs/a.py", &m));
+        assert!(!matches_compiled("src/logs", &m));
+        assert!(!matches_compiled("logs", &m));
+    }
+}
+
+#[cfg(test)]
+mod advisorignore_load_and_scan_tests {
+    use super::*;
+    use std::io::{Seek as _, Write as _};
+
+    #[test]
+    fn regular_advisorignore_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".advisorignore"), "# c\ngen/\n").unwrap();
+        assert_eq!(
+            load_advisorignore(&tmp.path().to_string_lossy()),
+            vec!["gen/".to_string()]
+        );
+    }
+
+    #[test]
+    fn oversized_advisorignore_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let big = vec![b'a'; ADVISORIGNORE_MAX_BYTES as usize + 1];
+        std::fs::write(tmp.path().join(".advisorignore"), big).unwrap();
+        assert!(load_advisorignore(&tmp.path().to_string_lossy()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_advisorignore_is_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::write(&real, "gen/\n").unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::os::unix::fs::symlink(&real, proj.join(".advisorignore")).unwrap();
+        assert!(load_advisorignore(&proj.to_string_lossy()).is_empty());
+
+        // A link to an endless device must return instead of reading until OOM.
+        let zero = tmp.path().join("zero");
+        std::fs::create_dir_all(&zero).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", zero.join(".advisorignore")).unwrap();
+        assert!(load_advisorignore(&zero.to_string_lossy()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_project_root_still_loads_its_advisorignore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join(".advisorignore"), "gen/\n").unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            load_advisorignore(&link.to_string_lossy()),
+            vec!["gen/".to_string()]
+        );
+    }
+
+    #[test]
+    fn read_scan_content_reaches_a_late_file_keyword() {
+        let tmp = tempfile::tempdir().unwrap();
+        let filler = "x = 1\n".repeat(20_000);
+        let early = tmp.path().join("early.py");
+        let late = tmp.path().join("late.py");
+        std::fs::write(&early, format!("password = 1\n{filler}")).unwrap();
+        std::fs::write(&late, format!("{filler}password = 1\n")).unwrap();
+        let late_path = late.to_string_lossy().into_owned();
+        let plain = tmp.path().join("plain.py");
+        std::fs::write(&plain, &filler).unwrap();
+
+        let read = |p: &str| read_scan_content(p);
+        let paths = vec![
+            late_path.clone(),
+            plain.to_string_lossy().into_owned(),
+            early.to_string_lossy().into_owned(),
+        ];
+        let ranked = rank_files(&paths, Some(&read), &[], None, None, None, 90);
+        let by = |p: &str| ranked.iter().find(|r| r.path == p).unwrap();
+        let late_rank = by(&late_path);
+        assert!(
+            late_rank.reasons.iter().any(|r| r == "password"),
+            "{late_rank:?}"
+        );
+        assert!(late_rank.priority > by(&paths[1]).priority, "{ranked:?}");
+        assert_eq!(late_rank.priority, by(&paths[2]).priority, "{ranked:?}");
+    }
+
+    #[test]
+    fn read_scan_content_leaves_no_gap_between_head_and_tail() {
+        // 4200 bytes: the keyword at byte 3991 is in the last 256 chars but past the head bytes.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("gap.py");
+        let mut text = "a".repeat(4200);
+        text.replace_range(3991..3999, "password");
+        std::fs::write(&path, &text).unwrap();
+        let out = read_scan_content(&path.to_string_lossy()).unwrap();
+        assert!(out.contains("password"), "{}", out.len());
+        // Same just above the whole-file threshold, where head + tail are joined.
+        let mut text = "a".repeat(6000);
+        text.replace_range(5900..5908, "password");
+        std::fs::write(&path, &text).unwrap();
+        let out = read_scan_content(&path.to_string_lossy()).unwrap();
+        assert!(out.contains("password"));
+        assert_eq!(out.chars().count(), CONTENT_SCAN_LIMIT + 1 + TAIL_EXTRA);
+    }
+
+    #[test]
+    fn read_scan_content_never_reads_the_whole_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("huge.bin");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.set_len(64 << 20).unwrap(); // sparse
+        f.seek(std::io::SeekFrom::End(-8)).unwrap();
+        f.write_all(b"password").unwrap();
+        drop(f);
+        let out = read_scan_content(&path.to_string_lossy()).unwrap();
+        assert!(out.chars().count() <= CONTENT_SCAN_LIMIT + 1 + TAIL_EXTRA);
+        assert!(out.ends_with("password"));
+    }
+
+    #[test]
+    fn read_scan_content_splits_multibyte_characters_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("m.txt");
+        std::fs::write(&path, format!("{}a", "é".repeat(5000))).unwrap();
+        let out = read_scan_content(&path.to_string_lossy()).unwrap();
+        assert!(!out.contains('\u{FFFD}'), "{out:?}");
+        assert!(out.ends_with('a'));
+        assert_eq!(out.chars().count(), CONTENT_SCAN_LIMIT + 1 + TAIL_EXTRA);
+    }
+
+    #[test]
+    fn read_scan_content_of_missing_file_is_empty() {
+        assert_eq!(
+            read_scan_content("/nonexistent/advisor/file").as_deref(),
+            Some("")
+        );
     }
 }
