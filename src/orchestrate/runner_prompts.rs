@@ -79,8 +79,9 @@ pub fn build_coder_prompt(runner_id: i64, config: &crate::config::TeamConfig) ->
     );
 
     format!(
-        "{head}{SCOPE_ANCHOR_BLOCK}{mid}{}{override_block}{tail}",
-        fix_count_trigger(max_fixes)
+        "{head}{SCOPE_ANCHOR_BLOCK}{mid}{}{override_block}{tail}\n\n{}",
+        fix_count_trigger(max_fixes),
+        super::TOKEN_ECONOMY
     )
 }
 

@@ -10,8 +10,10 @@ use super::FINDING_SCHEMA;
 /// The advisor prompt body, embedded at compile time (mirrors the runtime
 /// `importlib.resources` load of `_prompts/advisor.txt`).
 const ADVISOR_TEMPLATE: &str = include_str!("../assets/advisor.txt");
+use super::TOKEN_ECONOMY;
 
-const PLACEHOLDERS: [&str; 23] = [
+const PLACEHOLDERS: [&str; 24] = [
+    "token_economy",
     "team_name",
     "target_dir",
     "file_types",
@@ -237,6 +239,7 @@ pub fn build_advisor_prompt(config: &TeamConfig, history_block: &str) -> String 
         ("test_block", test_block),
         ("history_block", safe_history_block),
         ("finding_schema", FINDING_SCHEMA.to_string()),
+        ("token_economy", TOKEN_ECONOMY.to_string()),
     ];
     mapping.extend(tier_blocks(config));
     render(ADVISOR_TEMPLATE, &mapping)

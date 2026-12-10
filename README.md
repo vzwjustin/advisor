@@ -376,3 +376,4 @@ no-op or unhealthy install · `2` argparse / user error · `1` unexpected.
 ## License
 
 [MIT](LICENSE) — Copyright (c) 2025–2026 Justin Adams ([@vzwjustin](https://github.com/vzwjustin)).
+The agent prompts include token-economy rules adapted from [Chisle](https://github.com/JayPokale/Chisle) (MIT); see [NOTICE](NOTICE).

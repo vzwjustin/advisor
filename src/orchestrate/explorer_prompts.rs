@@ -47,6 +47,7 @@ pub fn build_explorer_prompt(
         .replace("{explorer_id}", &explorer_id.to_string())
         .replace("{team_name}", &sanitize_inline(&config.team_name))
         .replace("{files_block}", &files_block)
+        .replace("{token_economy}", super::TOKEN_ECONOMY)
 }
 
 /// Agent specs for the initial explorer pool (Haiku, read-only).
@@ -79,4 +80,21 @@ pub fn build_explorer_pool_agents(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod token_economy_tests {
+    use super::*;
+    use crate::config::{TeamConfigInput, default_team_config};
+
+    #[test]
+    fn explorer_prompt_includes_token_economy_before_report_format() {
+        let mut i = TeamConfigInput::new("/repo");
+        i.warn_unknown_model = false;
+        let p = build_explorer_prompt(&default_team_config(i), &[], &HashMap::new(), 1);
+        let eco = p.find("## Token economy").expect("section present");
+        let report = p.find("Structure your final report as:").unwrap();
+        assert!(eco < report);
+        assert!(!p.contains("{token_economy}"));
+    }
 }

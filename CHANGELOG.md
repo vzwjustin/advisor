@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Chisle token-economy rules in the core prompts.** A new shared section
+  (`src/assets/token_economy.txt`, adapted from
+  [Chisle](https://github.com/JayPokale/Chisle), MIT) now ships in the advisor,
+  explorer and fallback runner prompts, and the Dispatch Plan asks Opus to copy
+  it into every runner prompt it writes. It covers terse prose, short thinking,
+  a read-less context diet and a shortest-diff ladder for fixes. It never
+  trims security findings, severity reasoning or the required formats (SCOPE
+  line, finding schema, Exploration_Report, verdict tags). Attribution is in
+  the new `NOTICE` file.
+
 ### Changed
 
 - **Runner prompts are written in plain language.** The advisor's Dispatch Plan
