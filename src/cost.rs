@@ -399,7 +399,12 @@ pub fn load_pricing(path: &Path) -> Result<HashMap<String, (i64, i64)>, String> 
             let getint = |k: &str| -> Result<i64, String> {
                 match m.get(k) {
                     Some(serde_json::Value::Number(n)) if n.is_i64() || n.is_u64() => {
-                        Ok(n.as_i64().unwrap_or(0))
+                        n.as_i64().ok_or_else(|| {
+                            format!(
+                                "pricing file {}: family '{family}' {k:?} is too large (must fit a 64-bit signed integer)",
+                                path.display()
+                            )
+                        })
                     }
                     _ => Err(format!(
                         "pricing file {}: family '{family}' {k:?} must be an integer",
@@ -412,7 +417,12 @@ pub fn load_pricing(path: &Path) -> Result<HashMap<String, (i64, i64)>, String> 
             let getint = |v: &serde_json::Value, label: &str| -> Result<i64, String> {
                 match v {
                     serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => {
-                        Ok(n.as_i64().unwrap_or(0))
+                        n.as_i64().ok_or_else(|| {
+                            format!(
+                                "pricing file {}: family '{family}' array {label:?} is too large (must fit a 64-bit signed integer)",
+                                path.display()
+                            )
+                        })
                     }
                     _ => Err(format!(
                         "pricing file {}: family '{family}' array {label:?} must be an integer",
@@ -565,5 +575,23 @@ mod tests {
             .replace(missing.to_str().unwrap(), "<P>");
         assert_eq!(err, g["err_missing"].as_str().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod pricing_overflow_tests {
+    use super::*;
+
+    #[test]
+    fn pricing_value_above_i64_is_an_error_not_zero() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("p.json");
+        std::fs::write(
+            &p,
+            r#"{"opus":{"input":18446744073709551615,"output":1},"sonnet":[1,1],"haiku":[1,1]}"#,
+        )
+        .unwrap();
+        let err = load_pricing(&p).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
     }
 }

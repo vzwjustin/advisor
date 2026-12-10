@@ -1664,6 +1664,23 @@ fn parse_findings_input(text: &str) -> Vec<Finding> {
     parse_findings_from_text(text, None)
 }
 
+/// True when `text` is a JSON array, or a JSON object with a `findings` /
+/// `findings_in_batch` array, that holds no findings: an explicit "clean run".
+/// Empty input and unparseable text are not.
+fn is_explicit_empty_findings(text: Option<&str>) -> bool {
+    let Some(text) = text else { return false };
+    let stripped = text.trim().trim_start_matches('\u{FEFF}');
+    match serde_json::from_str::<serde_json::Value>(stripped) {
+        Ok(serde_json::Value::Array(a)) => a.is_empty(),
+        Ok(serde_json::Value::Object(o)) => ["findings_in_batch", "findings"].iter().any(|k| {
+            o.get(*k)
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| a.is_empty())
+        }),
+        _ => false,
+    }
+}
+
 /// `advisor baseline create|diff` — mirrors `cmd_baseline`.
 fn cmd_baseline(action: BaselineAction) -> ExitCode {
     match action {
@@ -1691,6 +1708,12 @@ fn cmd_baseline(action: BaselineAction) -> ExitCode {
             if findings.is_empty() && from_file.is_none() && std::io::stdin().is_terminal() {
                 eprintln!(
                     "✗ baseline create: no findings on stdin and no --from FILE; refusing to overwrite baseline with zero findings"
+                );
+                return ExitCode::from(2);
+            }
+            if findings.is_empty() && !is_explicit_empty_findings(text.as_deref()) {
+                eprintln!(
+                    "✗ baseline create: no findings could be read from the input (empty or unrecognised); refusing to write an empty baseline. For a genuinely clean run, pass `[]` or `{{\"findings\": []}}`."
                 );
                 return ExitCode::from(2);
             }
@@ -1839,8 +1862,15 @@ fn cmd_sarif_gate(file: &str, fail_on: Option<String>) -> ExitCode {
         .unwrap_or_else(|| "never".to_string())
         .trim()
         .to_ascii_lowercase();
-    let Some(gate) = advisor::sarif::fail_on_rank(&threshold) else {
+    if threshold.is_empty() || threshold == "never" {
         return ExitCode::SUCCESS;
+    }
+    let Some(gate) = advisor::sarif::fail_on_rank(&threshold) else {
+        // A typo in ADVISOR_FAIL_ON must not turn the gate off.
+        outln!(
+            "::error::advisor fail-on: unknown threshold {threshold:?} (use never, low, medium, high or critical)"
+        );
+        return ExitCode::from(2);
     };
     let doc = std::fs::read_to_string(file)
         .map_err(|e| e.to_string())
@@ -2374,7 +2404,16 @@ fn cmd_update(yes: bool, quiet: bool, json: bool) -> ExitCode {
     };
     let label = cmd.join(" ");
 
-    if !yes && std::io::stdin().is_terminal() {
+    if !yes && !std::io::stdin().is_terminal() {
+        eprintln!(
+            "{}",
+            error_box(&format!(
+                "no terminal to confirm on, so nothing was installed. Re-run with --yes to run `{label}`."
+            ))
+        );
+        return ExitCode::from(2);
+    }
+    if !yes {
         print!("\n  Proceed with `{label}`? [Y/n] ");
         let mut input = String::new();
         let _ = std::io::stdout().flush();
@@ -3503,5 +3542,26 @@ mod tests {
         );
 
         assert_eq!(rc, ExitCode::FAILURE);
+    }
+}
+
+#[cfg(test)]
+mod explicit_empty_tests {
+    use super::is_explicit_empty_findings;
+
+    #[test]
+    fn only_a_well_formed_empty_list_counts_as_a_clean_run() {
+        assert!(is_explicit_empty_findings(Some("[]")));
+        assert!(is_explicit_empty_findings(Some(" {\"findings\": []} \n")));
+        assert!(is_explicit_empty_findings(Some(
+            "{\"findings_in_batch\": []}"
+        )));
+        assert!(!is_explicit_empty_findings(None));
+        assert!(!is_explicit_empty_findings(Some("")));
+        assert!(!is_explicit_empty_findings(Some("\n")));
+        assert!(!is_explicit_empty_findings(Some("not json {{")));
+        assert!(!is_explicit_empty_findings(Some(
+            "{\"file_path\": \"a.py\"}"
+        )));
     }
 }

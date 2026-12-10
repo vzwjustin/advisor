@@ -210,6 +210,86 @@ pub fn unlock(file: &std::fs::File) -> std::io::Result<()> {
     }
 }
 
+/// Refuse a symlinked `.advisor` directory (or `.advisor/<sub>`) so a
+/// repository cannot point advisor's state files at somewhere else on disk.
+fn reject_symlinked_state_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut candidates = vec![dir];
+    if let Some(parent) = dir.parent()
+        && parent.file_name().is_some_and(|n| n == ".advisor")
+    {
+        candidates.push(parent);
+    }
+    for d in candidates {
+        if d.is_symlink() {
+            return Err(std::io::Error::other(format!(
+                "refusing to use symlinked directory: {}",
+                d.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn require_regular_file(file: &std::fs::File, path: &std::path::Path) -> std::io::Result<()> {
+    if file.metadata()?.is_file() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "refusing to use non-regular file: {}",
+            path.display()
+        )))
+    }
+}
+
+fn nofollow(opts: &mut std::fs::OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = opts;
+    }
+}
+
+/// Open `path` for appending (creating it and its parent directory), never
+/// following a symlink at the final component or in a `.advisor` directory,
+/// and only if the result is a regular file. State files live inside the
+/// repository under review, so the repository is untrusted input.
+pub fn open_append_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        reject_symlinked_state_dir(parent)?;
+    }
+    if path.is_symlink() {
+        return Err(std::io::Error::other(format!(
+            "refusing to write through symlink: {}",
+            path.display()
+        )));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true).read(true); // read: Windows LockFileEx needs it
+    nofollow(&mut opts);
+    let file = opts.open(path)?;
+    require_regular_file(&file, path)?;
+    Ok(file)
+}
+
+/// Open `path` for reading without following a symlink, only if it is a
+/// regular file (so a planted `/dev/zero` link cannot hang or exhaust memory).
+pub fn open_read_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        reject_symlinked_state_dir(parent)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    nofollow(&mut opts);
+    let file = opts.open(path)?;
+    require_regular_file(&file, path)?;
+    Ok(file)
+}
+
 /// Atomically write `text` to `target` (temp file in the same directory, then
 /// rename). Refuses to write through a symlink and fsyncs the temp file
 /// before the rename.
@@ -223,6 +303,7 @@ pub fn atomic_write_text(target: &std::path::Path, text: &str) -> std::io::Resul
     }
     let parent = target.parent().unwrap_or_else(|| std::path::Path::new("."));
     std::fs::create_dir_all(parent)?;
+    reject_symlinked_state_dir(parent)?;
     let name = target
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -421,7 +502,7 @@ fn infer_count_extensions(
 /// Read up to `max_bytes` from the end of a file (for bounded JSONL tail scans).
 pub fn read_tail_bytes(path: &std::path::Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
+    let mut file = open_read_nofollow(path)?;
     let size = file.metadata()?.len();
     if size == 0 {
         return Ok(Vec::new());
@@ -591,5 +672,53 @@ mod tests {
         assert_eq!(counts["rs"], 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod symlink_tests {
+    use super::*;
+
+    #[test]
+    fn append_refuses_symlinked_file_and_leaves_target_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, "keep\n").unwrap();
+        let adv = tmp.path().join(".advisor");
+        std::fs::create_dir_all(&adv).unwrap();
+        std::os::unix::fs::symlink(&victim, adv.join("history.jsonl")).unwrap();
+        assert!(open_append_nofollow(&adv.join("history.jsonl")).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
+    }
+
+    #[test]
+    fn append_refuses_symlinked_state_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, tmp.path().join(".advisor")).unwrap();
+        assert!(open_append_nofollow(&tmp.path().join(".advisor").join("h.jsonl")).is_err());
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn read_refuses_symlink_and_non_regular_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("events.jsonl");
+        std::os::unix::fs::symlink("/dev/zero", &link).unwrap();
+        assert!(open_read_nofollow(&link).is_err());
+        assert!(read_tail_bytes(&link, 1024).is_err());
+        assert!(open_read_nofollow(std::path::Path::new("/dev/null")).is_err());
+    }
+
+    #[test]
+    fn append_and_read_work_for_plain_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join(".advisor").join("history.jsonl");
+        {
+            use std::io::Write;
+            open_append_nofollow(&p).unwrap().write_all(b"a\n").unwrap();
+        }
+        assert_eq!(read_tail_bytes(&p, 1024).unwrap(), b"a\n");
     }
 }

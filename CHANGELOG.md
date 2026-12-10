@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **State files no longer follow symlinks.** `history.jsonl` and the live
+  `events.jsonl` are opened append-only with `O_NOFOLLOW`, only if they are
+  regular files, and a symlinked `.advisor` directory is refused. Before, a
+  cloned repo could commit `.advisor/history.jsonl -> ../../.bashrc` and the
+  history-append step would write finding text into the target. Reads of the
+  same files refuse symlinks and non-regular files too, so a link to
+  `/dev/zero` can no longer hang or exhaust memory in `advisor ui`.
+- **`advisor update` asks first, or refuses.** With no terminal and no
+  `--yes` it now prints the preview and exits 2 without installing. The
+  `/advisor-update` skill shows the preview, asks you, then runs
+  `advisor update --yes`.
+- **`~/.claude/CLAUDE.md` is never silently damaged.** `advisor install` and
+  `uninstall` refuse a file that is not valid UTF-8, and refuse one with a
+  start marker but no end marker (that used to delete everything after it).
+
+### Fixed
+
+- **Repos checked out under `build/`, `target/`, `vendor/` or `test/` got an
+  empty review.** The skip-dir and test-path checks ran on the absolute path.
+  They now use the path inside the scan root, which is canonicalised.
+- **`--since`, `--staged` and `--branch` dropped files with non-ASCII names.**
+  Git output is now read with `-z`.
+- **`--context -`** waits for the writer to finish instead of dropping slowly
+  piped input.
+- **`baseline create`** refuses empty or unreadable input instead of writing a
+  zero-entry baseline over a real one. Pass `[]` for a genuinely clean run.
+- **`sarif-gate`** exits 2 on an unknown `ADVISOR_FAIL_ON` instead of passing.
+- **`.advisorignore`** entries like `docs/gen/`, `docs/gen` and `/docs/gen`
+  now cover everything under that directory.
+- **Pricing files** with a value above the 64-bit signed limit are an error,
+  not `$0`.
+- **Advisor prompt:** says relayed reports arrive only between turns, so the
+  advisor ends its turn after dispatching a wave instead of re-reading what
+  the explorers already covered.
+
 ### Added
 
 - **More Chisle rules, in more places.**

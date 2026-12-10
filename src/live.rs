@@ -53,7 +53,7 @@ pub fn last_seq_from_tail(tail: &[u8]) -> i64 {
 }
 
 fn read_final_tail(path: &Path) -> Vec<u8> {
-    let mut f = match std::fs::File::open(path) {
+    let mut f = match crate::fs::open_read_nofollow(path) {
         Ok(f) => f,
         Err(_) => return vec![],
     };
@@ -105,10 +105,6 @@ pub fn append_event(
         return Err(format!("data must be a dict or None, got {}", data));
     }
     let path = live_events_path(target);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
-    }
-
     let ts_string: String = match ts {
         Some(s) => s.to_string(),
         None => {
@@ -125,12 +121,7 @@ pub fn append_event(
         }
     };
 
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .read(true) // Windows LockFileEx needs read or write access on the handle
-        .open(&path)
-        .map_err(|e| e.to_string())?;
+    let mut f = crate::fs::open_append_nofollow(&path).map_err(|e| e.to_string())?;
     crate::fs::lock_exclusive(&f).map_err(|e| e.to_string())?;
     let write_result = (|| -> Result<i64, String> {
         // Lock covers reading last seq and appending so concurrent CLIs do not reuse seqs.
@@ -178,7 +169,7 @@ pub fn load_recent_events(target: &Path, since: Option<i64>, limit: usize) -> Ve
     if !path.exists() {
         return vec![];
     }
-    let f = match std::fs::File::open(&path) {
+    let f = match crate::fs::open_read_nofollow(&path) {
         Ok(f) => f,
         Err(_) => return vec![],
     };
