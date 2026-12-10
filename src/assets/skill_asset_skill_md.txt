@@ -291,7 +291,7 @@ report, if the advisor does not respond within one turn, nudge it:
 SendMessage({
   to: "advisor",
   summary: "Verdict needed",
-  message: "Runner-N report relayed. Respond now: CONFIRM/NARROW/REDIRECT verdict for runner-N, or emit PROCESSING runner-N. Pending inbox = protocol violation."
+  message: "Runner-N report relayed. Please reply with a CONFIRM/NARROW/REDIRECT verdict for runner-N, or emit PROCESSING runner-N, before ending your turn."
 })
 ```
 

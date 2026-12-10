@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Advisor prompt wording** (`src/assets/advisor.txt`): override-style
+  phrasing replaced with plain instructions. Same rules, caps and checks;
+  only the wording changed.
+  - "Begin immediately … do not wait for any additional message" →
+    "Start with Step 1 … No separate start message will follow."
+  - "Turn-terminal contract (NON-NEGOTIABLE)" → "Ending each turn"; "MUST" /
+    "protocol violation" wording → plain statements of what stalls the run.
+  - The `PROTOCOL_VIOLATION:` tag is now `SCOPE NOTE:`. `advisor audit`
+    matches both, so transcripts from earlier runs still audit the same way.
+  - The SKILL.md "verdict needed" relay message drops "Pending inbox =
+    protocol violation".
+
 ## [0.9.0] - 2026-12-10
 
 Claude 5.5 defaults, Rust-only codebase (edition 2024), GitHub-release
