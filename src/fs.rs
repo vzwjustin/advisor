@@ -135,7 +135,8 @@ impl std::fmt::Display for ReadCappedError {
 /// Strips a leading UTF-8 BOM (`utf-8-sig`). Mirrors `_fs.read_text_capped`.
 pub fn read_text_capped(path: &std::path::Path, max_bytes: u64) -> Result<String, ReadCappedError> {
     use std::io::Read as _;
-    let file = match std::fs::File::open(path) {
+    // Repo-controlled state files: never follow a symlink or open a FIFO/device.
+    let file = match open_read_nofollow(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(ReadCappedError::NotFound);
@@ -168,8 +169,15 @@ fn lock_error_tolerable(err: &std::io::Error) -> bool {
         }
         #[cfg(unix)]
         {
-            // EAGAIN/EWOULDBLOCK, ENOSYS, EOPNOTSUPP, ENOLCK, ENOTSUP
-            return matches!(code, 11 | 38 | 45 | 95 | 122);
+            // EAGAIN/EWOULDBLOCK, ENOSYS, EOPNOTSUPP, ENOLCK, ENOTSUP (numbers differ per OS)
+            return [
+                libc::EAGAIN,
+                libc::ENOSYS,
+                libc::EOPNOTSUPP,
+                libc::ENOLCK,
+                libc::ENOTSUP,
+            ]
+            .contains(&code);
         }
         #[cfg(not(any(windows, unix)))]
         {
@@ -212,13 +220,15 @@ pub fn unlock(file: &std::fs::File) -> std::io::Result<()> {
 
 /// Refuse a symlinked `.advisor` directory (or `.advisor/<sub>`) so a
 /// repository cannot point advisor's state files at somewhere else on disk.
-fn reject_symlinked_state_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    let mut candidates = vec![dir];
-    if let Some(parent) = dir.parent()
-        && parent.file_name().is_some_and(|n| n == ".advisor")
-    {
-        candidates.push(parent);
-    }
+/// Any other directory is left alone: user-chosen output paths may legitimately
+/// sit under a symlink (`/tmp`, `/var` on macOS).
+pub fn reject_symlinked_state_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let is_advisor = |p: &std::path::Path| p.file_name().is_some_and(|n| n == ".advisor");
+    let candidates = match dir.parent() {
+        Some(parent) if is_advisor(parent) => vec![dir, parent],
+        _ if is_advisor(dir) => vec![dir],
+        _ => Vec::new(),
+    };
     for d in candidates {
         if d.is_symlink() {
             return Err(std::io::Error::other(format!(
@@ -245,7 +255,8 @@ fn nofollow(opts: &mut std::fs::OpenOptions) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        // O_NONBLOCK: opening a planted FIFO must fail the regular-file check, not hang.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(not(unix))]
     {
@@ -259,8 +270,10 @@ fn nofollow(opts: &mut std::fs::OpenOptions) {
 /// repository under review, so the repository is untrusted input.
 pub fn open_append_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        // Check before creating: a planted `.advisor` symlink must not get
+        // `<sub>` created in its target.
         reject_symlinked_state_dir(parent)?;
+        std::fs::create_dir_all(parent)?;
     }
     if path.is_symlink() {
         return Err(std::io::Error::other(format!(
@@ -302,8 +315,8 @@ pub fn atomic_write_text(target: &std::path::Path, text: &str) -> std::io::Resul
         )));
     }
     let parent = target.parent().unwrap_or_else(|| std::path::Path::new("."));
-    std::fs::create_dir_all(parent)?;
     reject_symlinked_state_dir(parent)?;
+    std::fs::create_dir_all(parent)?;
     let name = target
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -608,6 +621,24 @@ mod tests {
         assert!(lock_error_tolerable(&err));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn lock_error_tolerable_uses_platform_errno() {
+        for code in [
+            libc::EAGAIN,
+            libc::ENOSYS,
+            libc::ENOLCK,
+            libc::ENOTSUP,
+            libc::EOPNOTSUPP,
+        ] {
+            let err = std::io::Error::from_raw_os_error(code);
+            assert!(lock_error_tolerable(&err), "errno {code}");
+        }
+        // EDEADLK is 11 on macOS (== Linux EAGAIN) and must not be tolerated there.
+        let err = std::io::Error::from_raw_os_error(libc::EDEADLK);
+        assert!(!lock_error_tolerable(&err));
+    }
+
     #[cfg(windows)]
     #[test]
     fn lock_error_tolerable_windows_access_denied_code() {
@@ -699,6 +730,83 @@ mod symlink_tests {
         std::os::unix::fs::symlink(&outside, tmp.path().join(".advisor")).unwrap();
         assert!(open_append_nofollow(&tmp.path().join(".advisor").join("h.jsonl")).is_err());
         assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn append_refuses_symlinked_state_dir_without_creating_subdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, tmp.path().join(".advisor")).unwrap();
+        let events = tmp
+            .path()
+            .join(".advisor")
+            .join("live")
+            .join("events.jsonl");
+        assert!(open_append_nofollow(&events).is_err());
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+        let target = tmp.path().join(".advisor").join("live").join("out.txt");
+        assert!(atomic_write_text(&target, "x").is_err());
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn atomic_write_allows_symlinked_non_advisor_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        atomic_write_text(&link.join("out.sarif"), "ok").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(real.join("out.sarif")).unwrap(),
+            "ok"
+        );
+        assert!(open_read_nofollow(&link.join("out.sarif")).is_ok());
+    }
+
+    #[test]
+    fn atomic_write_refuses_planted_advisor_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, tmp.path().join(".advisor")).unwrap();
+        let err = atomic_write_text(&tmp.path().join(".advisor").join("b.jsonl"), "x").unwrap_err();
+        assert!(err.to_string().contains("symlinked directory"));
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn read_text_capped_refuses_symlink_and_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let adv = tmp.path().join(".advisor");
+        std::fs::create_dir_all(&adv).unwrap();
+        let secret = tmp.path().join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        let link = adv.join("suppressions.jsonl");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        assert!(matches!(
+            read_text_capped(&link, 1024),
+            Err(ReadCappedError::Io(_))
+        ));
+        let missing = adv.join("nope.jsonl");
+        assert!(matches!(
+            read_text_capped(&missing, 1024),
+            Err(ReadCappedError::NotFound)
+        ));
+
+        // A planted FIFO must be refused promptly, not block waiting for a writer.
+        let fifo = adv.join("fifo.jsonl");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_text_capped(&fifo, 1024).is_err());
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(true)
+        );
     }
 
     #[test]

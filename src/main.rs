@@ -19,7 +19,6 @@ use advisor::fence::sanitize_inline;
 use advisor::focus::{
     self, DEFAULT_TASK_PROMPT, FocusBatch, FocusTask, create_focus_batches, create_focus_tasks,
 };
-use advisor::fs::normalize_path;
 use advisor::install::{
     InstallAction, NUDGE_BODY, codex_cli_available, get_installed_skill_version, get_status,
     install, install_skill, install_update_skill, load_changelog_sections, load_release_notes,
@@ -770,16 +769,16 @@ fn coerce_finding_for_append(
     let run_id = map
         .get("run_id")
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(default_run_id)
-        .trim()
         .to_string();
     let timestamp = map
         .get("timestamp")
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(default_ts)
-        .trim()
         .to_string();
     let description = map
         .get("description")
@@ -793,7 +792,7 @@ fn coerce_finding_for_append(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     };
-    Ok(advisor::history::HistoryEntry {
+    let entry = advisor::history::HistoryEntry {
         timestamp,
         file_path: file_path.trim().to_string(),
         severity,
@@ -809,7 +808,44 @@ fn coerce_finding_for_append(
         fix: opt("fix"),
         rule_id: opt("rule_id"),
         tool: opt("tool"),
-    })
+    };
+    // The history reader skips longer lines on every read, so --dedup would
+    // re-append such an entry forever.
+    let line_len = entry.to_json_line().len();
+    if line_len > advisor::history::MAX_HISTORY_LINE {
+        return Err(format!(
+            "finding is {line_len} bytes serialized; limit is {} bytes — trim the description/evidence",
+            advisor::history::MAX_HISTORY_LINE
+        ));
+    }
+    Ok(entry)
+}
+
+#[cfg(test)]
+mod coerce_finding_tests {
+    use super::coerce_finding_for_append;
+    use serde_json::json;
+
+    #[test]
+    fn whitespace_only_run_id_and_timestamp_fall_back_to_defaults() {
+        let p = json!({
+            "file_path": "a.rs", "description": "d", "severity": "high",
+            "run_id": "   ", "timestamp": "\t "
+        });
+        let e = coerce_finding_for_append(&p, "run-default", "2026-01-01T00:00:00+00:00").unwrap();
+        assert_eq!(e.run_id, "run-default");
+        assert_eq!(e.timestamp, "2026-01-01T00:00:00+00:00");
+    }
+
+    #[test]
+    fn oversized_serialized_line_is_rejected() {
+        let big = "x".repeat(advisor::history::MAX_HISTORY_LINE);
+        let p = json!({"file_path": "a.rs", "description": big, "severity": "HIGH"});
+        let err = coerce_finding_for_append(&p, "r", "2026-01-01T00:00:00+00:00").unwrap_err();
+        assert!(err.contains("limit is"), "{err}");
+        let ok = json!({"file_path": "a.rs", "description": "small", "severity": "HIGH"});
+        assert!(coerce_finding_for_append(&ok, "r", "2026-01-01T00:00:00+00:00").is_ok());
+    }
 }
 
 /// `advisor history-append` — append confirmed findings from stdin. Mirrors
@@ -887,31 +923,20 @@ fn cmd_history_append(
             }
         }
     }
-    if dedup {
-        let existing =
-            advisor::history::load_recent_findings(&advisor::history::history_path(target), 500);
-        let mut seen: HashSet<(String, String, String, String)> = existing
-            .iter()
-            .map(|e| {
-                (
-                    e.run_id.clone(),
-                    normalize_path(&e.file_path),
-                    e.severity.clone(),
-                    e.description.clone(),
-                )
-            })
-            .collect();
-        entries.retain(|e| {
-            let key = (
-                e.run_id.clone(),
-                normalize_path(&e.file_path),
-                e.severity.clone(),
-                e.description.clone(),
-            );
-            seen.insert(key)
-        });
-    }
-    if entries.is_empty() {
+    // Dedup runs inside append_entries_dedup, under the append lock.
+    let appended = if dedup {
+        advisor::history::append_entries_dedup(target, &entries)
+    } else {
+        advisor::history::append_entries(target, &entries).map(|p| (p, entries.len()))
+    };
+    let (path, appended) = match appended {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("✗ {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if appended == 0 {
         if json {
             outln!(
                 "{{\"appended\": 0, \"run_id\": {}}}",
@@ -922,26 +947,15 @@ fn cmd_history_append(
         }
         return ExitCode::SUCCESS;
     }
-    let path = match advisor::history::append_entries(target, &entries) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("✗ {e}");
-            return ExitCode::from(2);
-        }
-    };
     if json {
         outln!(
             "{{\"schema_version\": \"1.0\", \"appended\": {}, \"run_id\": {}, \"history_path\": {}}}",
-            entries.len(),
+            appended,
             json_string(&default_run_id),
             json_string(&path.to_string_lossy())
         );
     } else if !quiet {
-        outln!(
-            "appended {} finding(s) to {}",
-            entries.len(),
-            path.display()
-        );
+        outln!("appended {} finding(s) to {}", appended, path.display());
     }
     ExitCode::SUCCESS
 }
@@ -960,6 +974,11 @@ fn cmd_checkpoints(target_str: &str, rm: Option<String>, clear: bool, json: bool
         .unwrap_or_else(|_| target.to_path_buf());
     if rm.is_some() && clear {
         eprintln!("✗ --rm and --clear are mutually exclusive");
+        return ExitCode::from(2);
+    }
+    // A planted `.advisor` symlink must not let --rm/--clear delete files in its target.
+    if let Err(e) = advisor::fs::reject_symlinked_state_dir(&target.join(".advisor")) {
+        eprintln!("✗ {e}");
         return ExitCode::from(2);
     }
     if let Some(id) = rm {
@@ -1043,6 +1062,31 @@ fn cmd_checkpoints(target_str: &str, rm: Option<String>, clear: bool, json: bool
         outln!("- `{id}`");
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(all(test, unix))]
+mod checkpoints_symlink_tests {
+    use super::*;
+
+    #[test]
+    fn clear_and_rm_refuse_a_symlinked_advisor_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("run-a.json");
+        std::fs::write(&victim, "{}").unwrap();
+        let target = tmp.path().join("repo");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&outside, target.join(".advisor")).unwrap();
+        let t = target.to_str().unwrap();
+
+        assert_eq!(cmd_checkpoints(t, None, true, false), ExitCode::from(2));
+        assert_eq!(
+            cmd_checkpoints(t, Some("a".into()), false, false),
+            ExitCode::from(2)
+        );
+        assert!(victim.exists());
+    }
 }
 
 /// `advisor history` — recent confirmed findings or aggregate stats. Mirrors
@@ -3039,6 +3083,28 @@ fn cmd_version(json: bool) -> ExitCode {
 
 // ── live ─────────────────────────────────────────────────────────────────────
 
+/// A string field of a live event for terminal output. `events.jsonl` is
+/// repo-controlled, so terminal escape sequences are stripped.
+fn live_event_text_field(ev: &serde_json::Value, key: &str, default: &str) -> String {
+    advisor::style::strip_ansi(ev.get(key).and_then(|v| v.as_str()).unwrap_or(default))
+}
+
+#[cfg(test)]
+mod live_text_field_tests {
+    use super::live_event_text_field;
+
+    #[test]
+    fn kind_and_ts_lose_terminal_escapes() {
+        let ev = serde_json::json!({
+            "ts": "\u{1b}[31m2026-01-01T00:00:00Z",
+            "kind": "\u{1b}]52;c;ZXZpbA==\u{7}run_start"
+        });
+        assert_eq!(live_event_text_field(&ev, "ts", ""), "2026-01-01T00:00:00Z");
+        assert_eq!(live_event_text_field(&ev, "kind", "event"), "run_start");
+        assert_eq!(live_event_text_field(&ev, "nope", "event"), "event");
+    }
+}
+
 fn cmd_live(action: LiveAction) -> ExitCode {
     match action {
         LiveAction::Record {
@@ -3149,8 +3215,8 @@ fn cmd_live(action: LiveAction) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             for ev in &events {
-                let ts = ev.get("ts").and_then(|v| v.as_str()).unwrap_or("");
-                let kind = ev.get("kind").and_then(|v| v.as_str()).unwrap_or("event");
+                let ts = live_event_text_field(ev, "ts", "");
+                let kind = live_event_text_field(ev, "kind", "event");
                 let data_payload = ev.get("data").cloned().unwrap_or(serde_json::json!({}));
                 let data_str = if data_payload
                     .as_object()
