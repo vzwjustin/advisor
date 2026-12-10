@@ -1207,9 +1207,9 @@ struct PlanArgs {
 fn dump_pricing_template() -> String {
     let payload = serde_json::json!({
         "_comment": "values are cents per 1M tokens — verify at https://www.anthropic.com/pricing; opus/sonnet/haiku are all required, extra keys (like this one) are ignored",
-        "opus": {"input": 1500, "output": 7500},
-        "sonnet": {"input": 300, "output": 1500},
-        "haiku": {"input": 25, "output": 125},
+        "opus": {"input": 400, "output": 2000},
+        "sonnet": {"input": 200, "output": 1000},
+        "haiku": {"input": 10, "output": 50},
     });
     ensure_ascii(&serde_json::to_string_pretty(&payload).unwrap_or_default())
 }

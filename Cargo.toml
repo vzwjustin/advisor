@@ -26,9 +26,9 @@ serde = { version = "1", features = ["derive"] }   # dataclass -> struct seriali
 serde_json = { version = "1", features = ["preserve_order"] }  # json / jsonl payloads (insertion-ordered keys for byte-parity with Python dict output)
 regex = "1"                                         # re module (model id, ansi, glob engine)
 once_cell = "1"                                      # module-level compiled regex (lazy)
-sha1 = "0.10"                                        # sarif rule-id + baseline description hash
+sha1 = "0.11"                                        # sarif rule-id + baseline description hash
 clap = { version = "4", features = ["derive"] }     # argparse CLI
-ureq = "2.9"                                        # urllib.request (PyPI / GitHub HTTP requests)
+ureq = "3"                                          # urllib.request (PyPI / GitHub HTTP requests)
 tiny_http = "0.12"                                  # http.server (lightweight web dashboard)
 fs2 = "0.4"                                         # advisory flock on JSONL append paths
 
