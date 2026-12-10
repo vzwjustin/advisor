@@ -1,6 +1,6 @@
 [package]
 name = "advisor-rs"
-version = "0.8.7"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.85"
 description = "advisor — an Opus-led code-review-and-fix pipeline for Claude Code."

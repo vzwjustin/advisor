@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-10
+
+Claude 5.5 defaults, Rust-only codebase (edition 2024), GitHub-release
+self-update, `advisor sarif-gate`, and restored installer write protections.
+
 ### Changed
 
 - **Default models** are now `claude-opus-5-5` (advisor), `claude-sonnet-5-5`
