@@ -2701,7 +2701,7 @@ fn cmd_update(yes: bool, quiet: bool, json: bool) -> ExitCode {
         Ok(status) => {
             if !status.success() {
                 eprintln!("{}", error_box("upgrade failed"));
-                return ExitCode::from(status.code().unwrap_or(1) as u8);
+                return ExitCode::from(status_exit_code(&status));
             }
         }
         Err(e) => {
