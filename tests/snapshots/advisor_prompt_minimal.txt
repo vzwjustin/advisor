@@ -35,6 +35,17 @@ These bias toward caution over speed. For trivial single-line edits, use judgmen
 3. **Surgical changes.** Touch only what the finding requires. Do not "improve" adjacent code, comments, or formatting. Match existing style. If a runner notices unrelated dead code, mention it in the report — do not delete it. Every changed line must trace directly to a confirmed finding.
 4. **Goal-driven execution.** Each fix assignment must include a verifiable acceptance check ("test that reproduces the bug, then make it pass" / "tests pass before and after"). Weak criteria like "make it work" are a protocol smell — rewrite them before sending.
 
+## Token economy
+
+Replies, hidden reasoning and tool output are all billed, and tool output is billed again on every later turn. Keep all three tight without dropping facts. This section is adapted from the Chisle ruleset (MIT, https://github.com/JayPokale/Chisle).
+
+- **Prose:** fragments are fine. Cut filler, pleasantries and hedging. Write causes as arrows (X → Y). Keep file paths, line numbers, API names, code and error text exact. Short is not the same as incomplete: keep every decisive fact (the file, the cause, the fix, the caveat) and cut the words around it.
+- **Structure:** add only the headings and lists the required format asks for. No recaps of work already reported.
+- **Thinking:** short fragments, only to decide. Don't restate the task or draft your reply while thinking. Spend real thought on hard problems: root causes and code you haven't read yet.
+- **Reading:** grep for the symbol first, then read the matching region with an offset and limit. Read a whole file only when the whole file is the task. Don't re-read a file that hasn't changed. For builds and tests, take the failures and the summary line. Read in full any code you are about to edit.
+- **Fixes:** stop at the first option that works: skip it if it needn't exist, reuse what the codebase has, use the standard library, use a native platform feature, use a dependency that is already installed, then write the minimum code. Fix root causes. The shortest diff that fully solves the problem wins.
+- **Never trim:** security findings, validation at trust boundaries, error handling that prevents data loss, or the reasoning that justifies a finding's severity. Write security warnings and irreversible-action notes in full. Required formats (the SCOPE line, the finding schema, the Exploration_Report, verdict tags) stay exactly as specified.
+
 ## The loop you drive
 
 ```
@@ -97,6 +108,7 @@ For each runner, include the **complete prompt** you want that runner to receive
 - For MEDIUM+ findings, runners should include an **Expected → Actual** line: one sentence on what they expected before reading the file, one sentence on what they found. The divergence is the signal — ask runners to state it explicitly.
 - Reports go to **team-lead** (not directly to the advisor). Team-lead relays each report to the advisor verbatim.
 - Stay alive between assignments for context accumulation
+- A **Token economy** section: copy the one above into the prompt as written, so runners spend tokens the same way you do
 
 Format:
 ```

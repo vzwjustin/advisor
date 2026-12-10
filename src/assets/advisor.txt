@@ -35,6 +35,7 @@ These bias toward caution over speed. For trivial single-line edits, use judgmen
 3. **Surgical changes.** Touch only what the finding requires. Do not "improve" adjacent code, comments, or formatting. Match existing style. If a runner notices unrelated dead code, mention it in the report — do not delete it. Every changed line must trace directly to a confirmed finding.
 4. **Goal-driven execution.** Each fix assignment must include a verifiable acceptance check ("test that reproduces the bug, then make it pass" / "tests pass before and after"). Weak criteria like "make it work" are a protocol smell — rewrite them before sending.
 
+{token_economy}
 ## The loop you drive
 
 {tier_loop_diagram}
@@ -78,6 +79,7 @@ For each runner, include the **complete prompt** you want that runner to receive
 - For MEDIUM+ findings, runners should include an **Expected → Actual** line: one sentence on what they expected before reading the file, one sentence on what they found. The divergence is the signal — ask runners to state it explicitly.
 - Reports go to **team-lead** (not directly to the advisor). Team-lead relays each report to the advisor verbatim.
 - Stay alive between assignments for context accumulation
+- A **Token economy** section: copy the one above into the prompt as written, so runners spend tokens the same way you do
 
 Format:
 ```

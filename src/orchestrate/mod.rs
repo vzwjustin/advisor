@@ -15,6 +15,9 @@ pub mod verify_dispatch;
 /// Canonical finding-report schema for runner output. Mirrors `_schema.FINDING_SCHEMA`.
 pub const FINDING_SCHEMA: &str = "- **File**: path:line_number\n- **Severity**: CRITICAL / HIGH / MEDIUM / LOW\n- **Description**: what the issue is\n- **Evidence**: the code path or proof\n- **Expected \u{2192} Actual**: *(MEDIUM+ only)* what you expected before reading this file \u{00b7} what you actually found — the divergence is the finding\n- **Fix**: suggested remediation";
 
+/// Shared token-economy rules (adapted from Chisle, MIT) injected into the advisor, explorer and runner prompts.
+pub const TOKEN_ECONOMY: &str = include_str!("../assets/token_economy.txt");
+
 pub use advisor_prompt::build_advisor_prompt;
 pub use agent_specs::{build_advisor_agent, build_runner_pool_agents};
 pub use agent_types::{

@@ -1,0 +1,29 @@
+Advisor
+Copyright (c) 2025-2026 Justin Adams
+
+The token-economy section shipped in the agent prompts
+(src/assets/token_economy.txt) is adapted from Chisle's ruleset
+(skills/chisle/SKILL.md), under the MIT license.
+
+Chisle - https://github.com/JayPokale/Chisle
+Copyright (c) 2026 Jay Pokale
+
+Chisle's own ruleset began as a merge of two MIT-licensed skills; their
+notices follow Chisle's NOTICE file:
+
+caveman - https://github.com/JuliusBrussee/caveman
+Copyright (c) 2026 Julius Brussee
+
+ponytail - https://github.com/DietrichGebert/ponytail
+Copyright (c) 2026 DietrichGebert
+
+Permission notice (MIT): Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated documentation files
+(the "Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following
+conditions: The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software. THE SOFTWARE
+IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. See
+LICENSE for the full text.

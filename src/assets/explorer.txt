@@ -28,6 +28,7 @@ Read and explore ONLY these files:
 
 ## Exploration_Report format
 
+{token_economy}
 Structure your final report as:
 
 ```
