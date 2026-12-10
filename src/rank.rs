@@ -850,7 +850,16 @@ fn normalize_base_for_ignore(base: &Path) -> PathBuf {
 
 fn relative_to_base_for_ignore(file_path: &str, base: &Path) -> Option<String> {
     let path = Path::new(file_path);
-    let rel = path.strip_prefix(base).ok()?;
+    // `base` is canonical; a path reached through a symlink (macOS /var -> /private/var) is not.
+    let rel = match path.strip_prefix(base) {
+        Ok(rel) => rel.to_path_buf(),
+        Err(_) => path
+            .canonicalize()
+            .ok()?
+            .strip_prefix(base)
+            .ok()?
+            .to_path_buf(),
+    };
     let rel = rel.to_string_lossy().replace('\\', "/");
     if rel.is_empty() { None } else { Some(rel) }
 }
@@ -1522,6 +1531,41 @@ mod tests {
         );
 
         let ranked_paths: Vec<String> = ranked.iter().map(|r| r.path.replace('\\', "/")).collect();
+        assert!(ranked_paths.iter().any(|p| p.ends_with("src/public.py")));
+        assert!(!ranked_paths.iter().any(|p| p.ends_with("src/secret.py")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slash_advisorignore_matches_paths_through_symlinked_target() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(real.join("src")).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let secret = link.join("src").join("secret.py");
+        let public = link.join("src").join("public.py");
+        std::fs::write(&secret, "password = 'x'").unwrap();
+        std::fs::write(&public, "password = 'x'").unwrap();
+
+        // Paths go through the symlink; the base is canonicalised to `real`.
+        let paths = vec![
+            secret.to_string_lossy().to_string(),
+            public.to_string_lossy().to_string(),
+        ];
+        let read = |p: &str| std::fs::read_to_string(p).ok();
+        let ranked = rank_files_with_base(
+            &paths,
+            Some(&read),
+            &["src/secret.py".to_string()],
+            None,
+            None,
+            None,
+            90,
+            &link,
+        );
+
+        let ranked_paths: Vec<String> = ranked.iter().map(|r| r.path.clone()).collect();
         assert!(ranked_paths.iter().any(|p| p.ends_with("src/public.py")));
         assert!(!ranked_paths.iter().any(|p| p.ends_with("src/secret.py")));
     }

@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`sarif-gate`** exits 2 on an unknown `ADVISOR_FAIL_ON` instead of passing.
 - **`.advisorignore`** entries like `docs/gen/`, `docs/gen` and `/docs/gen`
   now cover everything under that directory.
+- **Ignore and skip-dir checks under a symlinked path** (macOS `/var` →
+  `/private/var`): a file path that does not share the canonical scan root's
+  prefix is canonicalised before matching, so slash rules still apply.
 - **Pricing files** with a value above the 64-bit signed limit are an error,
   not `$0`.
 - **Advisor prompt:** says relayed reports arrive only between turns, so the
