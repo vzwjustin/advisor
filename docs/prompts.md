@@ -5,9 +5,9 @@ prompt templates. It is intended for contributors modifying prompts. If
 you're just using the tool, see `README.md`.
 
 The advisor prompt body lives in
-[`advisor/orchestrate/_prompts/advisor.txt`](../advisor/orchestrate/_prompts/advisor.txt).
+[`src/assets/advisor.txt`](../src/assets/advisor.txt).
 Runner prompts live inline in
-[`advisor/orchestrate/runner_prompts.py`](../advisor/orchestrate/runner_prompts.py).
+[`src/orchestrate/runner_prompts.rs`](../src/orchestrate/runner_prompts.rs).
 
 ---
 
@@ -60,7 +60,7 @@ find auth bugs
 ```
 ```
 
-See `build_advisor_prompt()` in `advisor/orchestrate/advisor_prompt.py`. Adopt the same pattern
+See `build_advisor_prompt()` in `src/orchestrate/advisor_prompt.rs`. Adopt the same pattern
 for any future free-form untrusted input.
 
 ---
@@ -73,7 +73,7 @@ The `CLAUDE.md` nudge instructs Claude Code to call `TeamDelete` → `TeamCreate
 renders as a Bash log). Without this rule, the first visible action is
 "Bash: building prompt…" which is confusing.
 
-See `advisor/install.py:82-105`.
+See the nudge text in `src/assets/nudge_body.txt` (written by `render_block` / `apply_nudge` in `src/install.rs`).
 
 ---
 
@@ -112,22 +112,22 @@ they read.
 
 ---
 
-## 7. Why the prompt lives in a `.txt` file, not a Python string
+## 7. Why the prompt lives in a `.txt` file, not a string literal
 
-The advisor body is ~210 lines of prose. Keeping it in Python had three
+The advisor body is ~210 lines of prose. Keeping it inline in code had three
 problems:
 
 1. **Diffs were noisy.** A one-word wording change showed up as a
-   monstrous triple-quoted-string diff.
+   monstrous multi-line-string diff.
 2. **IDEs didn't render it.** Markdown-ish content inside a string doesn't
    get spell-check, table-of-contents, or preview.
 3. **Escape hazards.** Braces inside the body (`{file_path}`, JSON
-   examples) collided with `.format()`.
+   examples) collided with format-string placeholders.
 
-The `.txt` file is loaded via `importlib.resources` so it ships inside the
-wheel, and placeholder substitution is a single-pass `re.sub` that leaves
-unknown braces intact. See `_render()` in
-[`advisor/orchestrate/advisor_prompt.py`](../advisor/orchestrate/advisor_prompt.py).
+The `.txt` file is embedded in the binary at compile time with
+`include_str!`, and placeholder substitution is a single-pass scan that
+replaces only allowlisted `{name}` placeholders and leaves other braces intact. See `render()` in
+[`src/orchestrate/advisor_prompt.rs`](../src/orchestrate/advisor_prompt.rs).
 
 ---
 

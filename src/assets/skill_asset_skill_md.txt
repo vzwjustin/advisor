@@ -40,13 +40,11 @@ directly as the `prompt` parameter to Agent:
 TMPF=$(mktemp) && advisor prompt advisor TARGET --context 'CONTEXT' --quiet > "$TMPF" && echo "$TMPF"
 ```
 
-If `advisor` is not on `python3`'s path (uv-tool installs), the command
-above still works because `advisor` resolves via `$PATH`. If you get
-`command not found`, find the tool interpreter with
-`head -1 $(which advisor)` and substitute it for `python3`:
+If you get `command not found`, the binary is installed but not on
+`$PATH`: `cargo install` puts it in `~/.cargo/bin`, so call it by full path:
 
 ```bash
-TMPF=$(mktemp) && /home/USER/.local/share/uv/tools/advisor-agent/bin/python3 -m advisor   prompt advisor TARGET --context 'CONTEXT' --quiet > "$TMPF" && echo "$TMPF"
+TMPF=$(mktemp) && ~/.cargo/bin/advisor prompt advisor TARGET --context 'CONTEXT' --quiet > "$TMPF" && echo "$TMPF"
 ```
 
 The Bash command prints the unique tmpfile path. Then `Read("<that path>")`
@@ -89,23 +87,19 @@ Claude Code's native team tools — no external API calls.
 Target directory: if the user did not specify one, default to the current
 working directory.
 
-**Correct API signature:**
-```python
-default_team_config(
-    target_dir: str,           # required - the directory to review
-    team_name: str = "review",
-    file_types: str = "*.py",
-    max_runners: int | None = None,   # None → env ADVISOR_MAX_RUNNERS or 5
-    min_priority: int = 3,
-    context: str = "",          # ← user's request goes HERE (not 'user_request')
-    advisor_model: str = "claude-opus-5-5",
-    runner_model: str = "claude-sonnet-5-5",
-    # Common optional kwargs — see `advisor plan --help` for the full list
-    preset: str | None = None,        # e.g. "python-web", "node-api"
-    test_command: str = "",           # e.g. "pytest -q" — re-dispatch on failure
-    max_fixes_per_runner: int = 5,    # rotation cap; lower if runners exhaust context
-)
+**Correct CLI usage (`advisor prompt advisor --help` lists every flag):**
 ```
+advisor prompt advisor TARGET            # TARGET: directory to review (default .)
+  --context 'CONTEXT'                    # ← user's request goes HERE
+  --file-types '*.py'                    # default; comma-separated globs
+  --preset python-web                    # optional rule pack (`advisor presets`)
+  --advisor-model claude-opus-5-5        # optional pins (default: these)
+  --runner-model claude-sonnet-5-5
+  --team review --quiet
+```
+Settings without a flag come from the environment: `ADVISOR_MAX_RUNNERS`
+(default 5), `ADVISOR_MIN_PRIORITY` (default 3), `ADVISOR_TEST_COMMAND`
+(e.g. `pytest -q`; re-dispatch on failure).
 
 **Concrete example (use this pattern verbatim):**
 ```bash
@@ -113,9 +107,9 @@ TMPF=$(mktemp) && advisor prompt advisor /Users/.../project   --context 'Audit c
 ```
 
 **NEVER do these:**
-- ❌ Use kwarg `user_request` (it doesn't exist — use `context`)
-- ❌ Pass Python code as the Agent prompt — the prompt must be the built string,
-  not the code that builds it
+- ❌ Use a `--user-request` flag (it doesn't exist — use `--context`)
+- ❌ Pass the `advisor prompt` command as the Agent prompt — the prompt must be
+  the built string it prints, not the command that builds it
 
 **Stale-mailbox recovery (if you must re-spawn after a bad spawn):**
 If you sent a `shutdown_request` to a badly-spawned advisor and need to
@@ -258,7 +252,7 @@ Agent({ name: "runner-2", description: "Pool runner 2 — reads batch from initi
 ...
 ```
 
-The generic `build_runner_pool_prompt` in the Python API is a fallback
+The generic runner prompt (`advisor prompt runner`) is a fallback
 for cases when you're spawning runners without the advisor — the live
 pipeline never uses it.
 

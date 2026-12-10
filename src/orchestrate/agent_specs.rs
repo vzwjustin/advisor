@@ -2,7 +2,7 @@
 //!
 //! Mirrors the Python `build_advisor_agent` / `build_runner_pool_agents` helpers.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::config::TeamConfig;
 
@@ -54,7 +54,7 @@ pub fn build_runner_pool_agents(config: &TeamConfig, pool_size: Option<i64>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{default_team_config, TeamConfigInput};
+    use crate::config::{TeamConfigInput, default_team_config};
 
     fn minimal() -> TeamConfig {
         let mut i = TeamConfigInput::new("/repo");

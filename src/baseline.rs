@@ -8,7 +8,7 @@ use std::path::Path;
 
 use sha1::{Digest, Sha1};
 
-use crate::fs::{atomic_write_text, posix_normpath, read_text_capped, MAX_ADVISOR_FILE_BYTES};
+use crate::fs::{MAX_ADVISOR_FILE_BYTES, atomic_write_text, posix_normpath, read_text_capped};
 use crate::jsonutil::ensure_ascii;
 use crate::models::Finding;
 use crate::sarif::synthesize_rule_id;

@@ -41,5 +41,5 @@ advisor <subcommand> <args>
 
 - [ ] The bug is reproducible with `NO_COLOR=1` set (rules out an
       ANSI-styling issue)
-- [ ] The bug reproduces after `pip install -U advisor-agent`
+- [ ] The bug reproduces after `advisor update` (latest release)
 - [ ] I searched existing issues for duplicates

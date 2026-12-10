@@ -2,8 +2,8 @@
 //! Markdown PR comment (collapsible `<details>` per finding + severity table).
 //! Pure string-in, string-out.
 
-use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::LazyLock;
 
 use crate::models::Finding;
 use crate::sarif::strip_controls;
@@ -13,8 +13,8 @@ const GITHUB_BODY_LIMIT: usize = 60_000;
 const EVIDENCE_BYTE_CAP: usize = 500;
 
 // `<(/?)details\b`, case-insensitive — defense-in-depth for evidence content.
-static DETAILS_TAG_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)<(/?)details\b").expect("details regex is valid"));
+static DETAILS_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<(/?)details\b").expect("details regex is valid"));
 
 /// HTML-escape with `quote=True`, matching Python `html.escape`.
 fn escape_html(text: &str) -> String {

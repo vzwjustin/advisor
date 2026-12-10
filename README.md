@@ -14,9 +14,8 @@ final report ships. Optional fix wave applies edits the same way.
 No external API calls. Runs entirely through Claude Code's native
 `TeamCreate` / `Agent` / `SendMessage` tools.
 
-**Implementation:** Rust (`advisor-rs` crate, `advisor` CLI). The Python
-package has been superseded on `main`; see [`RUST_PORT_PLAN.md`](RUST_PORT_PLAN.md)
-and [`PORT_NOTES.md`](PORT_NOTES.md) for migration status.
+**Implementation:** Rust (`advisor-rs` crate, `advisor` CLI). The earlier
+Python package (`advisor-agent` on PyPI) is retired and no longer updated.
 
 ## Team (three-tier, default)
 
@@ -64,18 +63,10 @@ cargo install --git https://github.com/vzwjustin/advisor --tag v0.8.7
 # Run without installing
 cargo run -- version
 cargo run -- pipeline src/
-
-# PyPI (published releases — package name advisor-agent)
-pipx install advisor-agent
-pipx upgrade advisor-agent
-
-# Plain pip / uv
-pip install advisor-agent
-uv tool install advisor-agent
 ```
 
-PyPI releases may trail `main` during the Rust migration. For the latest
-features (three-tier architecture, Rust port), build from source.
+`advisor-agent` on PyPI is the retired Python package — don't install it.
+Upgrade an existing install with `advisor update`.
 
 </details>
 
@@ -129,7 +120,7 @@ advisor status                         # install health check
 advisor status --json                  # JSON-formatted health for scripting
 advisor doctor                         # extended diagnostic: git/claude/codex/env checks
 advisor install                        # install nudge + /advisor skill (prints What's new on upgrade)
-advisor update                         # self-upgrade via PyPI, then re-runs install
+advisor update                         # self-upgrade to the latest GitHub release, then re-runs install
 advisor changelog [VERSION]            # print bundled CHANGELOG section(s); --since X.Y.Z for a digest
 advisor uninstall                      # remove nudge + /advisor skill
 advisor ui                             # launch local web dashboard on 127.0.0.1:8765 (Findings · Live · Plan · Run config · Cost)
@@ -195,7 +186,7 @@ component (`docs` matches both `docs/` and `foo/docs/bar.py`).
 
 ## Rust library
 
-The crate root re-exports the same surface the Python package exposed:
+The crate root re-exports the main library surface:
 
 ```rust
 use advisor::{
@@ -381,8 +372,6 @@ no-op or unhealthy install · `2` argparse / user error · `1` unexpected.
   runtime flow, data contract, design invariants
 - [`docs/prompts.md`](docs/prompts.md) — prompt engineering notes for
   contributors modifying prompt templates
-- [`RUST_PORT_PLAN.md`](RUST_PORT_PLAN.md) — Rust migration plan
-- [`PORT_NOTES.md`](PORT_NOTES.md) — Python parity status
 
 ## License
 

@@ -15,7 +15,6 @@ dependencies = [
  "clap",
  "fs2",
  "libc",
- "once_cell",
  "regex",
  "serde",
  "serde_json",

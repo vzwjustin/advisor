@@ -1,38 +1,39 @@
 //! Port of `advisor/audit.py` — post-hoc, pure-text analysis of an advisor run
 //! transcript against a checkpoint's caps + batch layout.
 //!
-//! The CLI entry (`advisor audit RUN_ID`) additionally needs `checkpoint.py`'s
-//! loader (tracked in PORT_NOTES); this module ports the analysis, which takes
-//! the checkpoint fields it reads via [`AuditCheckpoint`].
+//! The CLI entry (`advisor audit RUN_ID`) loads the checkpoint via
+//! `crate::checkpoint`; this module holds the analysis, which takes the
+//! checkpoint fields it reads via [`AuditCheckpoint`].
 
-use once_cell::sync::Lazy;
 use regex::Regex;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
+use std::sync::LazyLock;
 
-use crate::verify::{parse_findings_with_drift, INCOMPLETE_FILE_PATH};
 use crate::Finding;
+use crate::verify::{INCOMPLETE_FILE_PATH, parse_findings_with_drift};
 
 /// Max `PROTOCOL_VIOLATION` lines surfaced (`PROTOCOL_VIOLATION_CAP`).
 pub const PROTOCOL_VIOLATION_CAP: usize = 1000;
 
 const RUNNER_ATTRIBUTION_WINDOW: usize = 2000;
 
-static FIX_ASSIGNMENT_RE: Lazy<Regex> = Lazy::new(|| {
+static FIX_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)##\s+Fix\s+assignment\s*\(\s*(?:\*\*LAST\s+FIX\*\*\s*\()?(?:fix\s+)?(\d+)\s+of\s+(\d+)")
         .expect("fix-assignment regex")
 });
-static RUNNER_MENTION_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"runner-(\d+)").expect("runner regex"));
-static CONTEXT_PRESSURE_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)CONTEXT_PRESSURE").expect("context-pressure regex"));
-static PROTOCOL_VIOLATION_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?mi)^\s*PROTOCOL_VIOLATION\s*:\s*[^\n]*").expect("protocol regex"));
-static HANDOFF_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"##\s+Handoff\s+from\s+runner-\d+").expect("handoff regex"));
-static SENDMESSAGE_TO_RUNNER_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#"to\s*=\s*['"]runner-(\d+)['"]"#).expect("to-runner regex"));
-static SENDMESSAGE_OPEN_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"SendMessage\s*\(").expect("sendmessage regex"));
+static RUNNER_MENTION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"runner-(\d+)").expect("runner regex"));
+static CONTEXT_PRESSURE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)CONTEXT_PRESSURE").expect("context-pressure regex"));
+static PROTOCOL_VIOLATION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?mi)^\s*PROTOCOL_VIOLATION\s*:\s*[^\n]*").expect("protocol regex")
+});
+static HANDOFF_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"##\s+Handoff\s+from\s+runner-\d+").expect("handoff regex"));
+static SENDMESSAGE_TO_RUNNER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"to\s*=\s*['"]runner-(\d+)['"]"#).expect("to-runner regex"));
+static SENDMESSAGE_OPEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"SendMessage\s*\(").expect("sendmessage regex"));
 
 /// The checkpoint fields the audit reads. Mirrors the subset of `Checkpoint`
 /// used by `audit_transcript`.

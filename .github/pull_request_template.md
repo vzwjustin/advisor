@@ -5,7 +5,7 @@
 ## Changes
 
 <!-- Bullet list of user-visible changes. Reference files with
-     `path/to/file.py:NN` where helpful. -->
+     `path/to/file.rs:NN` where helpful. -->
 
 -
 -
@@ -20,7 +20,7 @@
 
 ## Checklist
 
-- [ ] `make check` passes locally (ruff + mypy + pytest)
+- [ ] `make check` passes locally (clippy + fmt + cargo test)
 - [ ] New code has tests (or a justification in the PR description)
 - [ ] `CHANGELOG.md` has an `[Unreleased]` entry describing the change
 - [ ] README / `docs/` updated if user-facing behavior changed

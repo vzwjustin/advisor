@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::LazyLock;
 
 use crate::orchestrate::agent_types::{
     ADVISOR_SUBAGENT_TYPE, DEPRECATED_SUBAGENT_TYPES, HARNESS_AGENT_TYPES, RUNNER_SUBAGENT_TYPE,
@@ -25,11 +25,12 @@ pub const CODEX_SKILLS_SUBDIR: &str = "skills";
 const CLAUDE_MD_MAX_BYTES: usize = 1_048_576;
 const SKILL_MD_MAX_BYTES: usize = 262_144;
 
-static BADGE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<!--\s*advisor:([^\s>]+)\s*-->").unwrap());
-static PYPI_VERSION_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^[A-Za-z0-9._+!\-]{1,64}$").unwrap());
+static BADGE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<!--\s*advisor:([^\s>]+)\s*-->").unwrap());
+static VERSION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._+!\-]{1,64}$").unwrap());
 #[allow(dead_code)]
-static BLOCK_RE: Lazy<Regex> = Lazy::new(|| {
+static BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
         "{}.*?{}",
         regex::escape(START_MARKER),
@@ -143,8 +144,8 @@ pub fn parse_badge(text: &str) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
-pub fn is_valid_pypi_version(v: &str) -> bool {
-    PYPI_VERSION_RE.is_match(v)
+pub fn is_valid_version(v: &str) -> bool {
+    VERSION_RE.is_match(v)
 }
 
 /// Parse a semver-ish string to `(major, minor, patch)` ints. Ignores pre/dev/local.
@@ -245,7 +246,7 @@ pub fn render_block(body: &str) -> String {
 fn strip_all_blocks(text: &str) -> String {
     // Use a non-greedy dot-all regex to remove all sentinel blocks.
     // BLOCK_RE is DOTALL via (?s) flag — we rebuild with (?s) here.
-    static BLOCK_DOTALL: Lazy<Regex> = Lazy::new(|| {
+    static BLOCK_DOTALL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
             "(?s){}.*?{}",
             regex::escape(START_MARKER),
@@ -684,8 +685,8 @@ const CHANGELOG_MAX_BYTES: usize = 1_048_576;
 
 static CHANGELOG_PATHS: &[&str] = &["CHANGELOG.md"];
 
-static SECTION_START_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?m)^## \[([^\]]+)\]([^\n]*)").unwrap());
+static SECTION_START_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^## \[([^\]]+)\]([^\n]*)").unwrap());
 
 fn read_changelog() -> Option<String> {
     // look relative to the executable, then CWD
@@ -820,16 +821,27 @@ pub fn fetch_url_limited(url: &str, timeout_secs: u64, limit_bytes: u64) -> Opti
     Some(buf)
 }
 
-pub fn fetch_pypi_latest_version(package: &str, timeout_secs: u64) -> Option<String> {
-    let url = format!("https://pypi.org/pypi/{}/json", package);
-    let bytes = fetch_url_limited(&url, timeout_secs, 1_048_576)?;
-    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let version = val.get("info")?.get("version")?.as_str()?;
-    if is_valid_pypi_version(version) {
+/// GitHub repository that publishes advisor releases.
+pub const RELEASE_REPO: &str = "vzwjustin/advisor";
+
+/// Extract a version from a GitHub "latest release" payload: its `tag_name`
+/// with any leading `v` stripped, or `None` if absent or malformed.
+pub fn parse_release_version(payload: &[u8]) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    let tag = val.get("tag_name")?.as_str()?;
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    if is_valid_version(version) {
         Some(version.to_string())
     } else {
         None
     }
+}
+
+/// Latest published release version of advisor, from the GitHub releases API.
+pub fn fetch_latest_release_version(timeout_secs: u64) -> Option<String> {
+    let url = format!("https://api.github.com/repos/{RELEASE_REPO}/releases/latest");
+    let bytes = fetch_url_limited(&url, timeout_secs, 1_048_576)?;
+    parse_release_version(&bytes)
 }
 
 pub fn fetch_remote_changelog(url: &str, timeout_secs: u64) -> Option<String> {
@@ -871,7 +883,7 @@ pub fn check_for_update_cached(
         if let Ok(text) = read_text_capped(&path, 4096) {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
                 if let Some(latest_val) = val.get("latest").and_then(|v| v.as_str()) {
-                    if is_valid_pypi_version(latest_val) {
+                    if is_valid_version(latest_val) {
                         cached_latest = Some(latest_val.to_string());
                     }
                 }
@@ -886,7 +898,7 @@ pub fn check_for_update_cached(
     let latest = if cached_latest.is_some() && elapsed < ttl_seconds {
         cached_latest
     } else {
-        let fetched = fetch_pypi_latest_version("advisor-agent", 5);
+        let fetched = fetch_latest_release_version(5);
         if fetched.is_none() {
             cached_latest
         } else {
@@ -1034,13 +1046,26 @@ mod tests {
             v["newer_false"].as_bool().unwrap()
         );
 
-        // valid / invalid version strings
+        // GitHub release payload -> version
         assert_eq!(
-            is_valid_pypi_version("0.8.4"),
-            v["valid_ver"].as_bool().unwrap()
+            parse_release_version(br#"{"tag_name":"v0.8.7"}"#).as_deref(),
+            Some("0.8.7")
         );
         assert_eq!(
-            is_valid_pypi_version("\x1b[31m0.8.4\x1b[0m"),
+            parse_release_version(br#"{"tag_name":"0.9.0"}"#).as_deref(),
+            Some("0.9.0")
+        );
+        assert_eq!(
+            parse_release_version(br#"{"tag_name":"v0.8.7; rm -rf"}"#),
+            None
+        );
+        assert_eq!(parse_release_version(br#"{"name":"no tag"}"#), None);
+        assert_eq!(parse_release_version(b"not json"), None);
+
+        // valid / invalid version strings
+        assert_eq!(is_valid_version("0.8.4"), v["valid_ver"].as_bool().unwrap());
+        assert_eq!(
+            is_valid_version("\x1b[31m0.8.4\x1b[0m"),
             v["invalid_ver_escape"].as_bool().unwrap()
         );
 

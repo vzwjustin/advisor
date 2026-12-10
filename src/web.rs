@@ -8,10 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Response, Server};
 
 use crate::cost::estimate_cost;
-use crate::focus::{create_focus_tasks, FocusTask};
+use crate::focus::{FocusTask, create_focus_tasks};
 use crate::fs::CONTENT_SCAN_LIMIT;
-use crate::history::{history_path, load_recent, HistoryEntry, HISTORY_SCHEMA_VERSION};
-use crate::live::{latest_seq, live_events_path, load_recent_events, LIVE_SCHEMA_VERSION};
+use crate::history::{HISTORY_SCHEMA_VERSION, HistoryEntry, history_path, load_recent};
+use crate::live::{LIVE_SCHEMA_VERSION, latest_seq, live_events_path, load_recent_events};
 use crate::rank::{load_advisorignore, rank_files_with_base};
 
 // Embedded assets via include_str!
@@ -561,11 +561,7 @@ fn handle_get(
             let file_latest = latest_seq(&state.target);
             let next_token = if file_latest > 0 {
                 if let Some(s) = since {
-                    if s > file_latest {
-                        0
-                    } else {
-                        file_latest
-                    }
+                    if s > file_latest { 0 } else { file_latest }
                 } else {
                     file_latest
                 }
@@ -601,12 +597,10 @@ pub fn run_server(
 ) -> Result<(), std::io::Error> {
     let allowed_binds = ["127.0.0.1", "localhost", "::1", "[::1]"];
     if !allowed_binds.contains(&host) {
-        return Err(std::io::Error::other(
-            format!(
-                "refusing to bind non-loopback host {:?}: only loopback binds are supported. Pass one of {:?}",
-                host, allowed_binds
-            ),
-        ));
+        return Err(std::io::Error::other(format!(
+            "refusing to bind non-loopback host {:?}: only loopback binds are supported. Pass one of {:?}",
+            host, allowed_binds
+        )));
     }
 
     let addr = format!("{}:{}", host, port);

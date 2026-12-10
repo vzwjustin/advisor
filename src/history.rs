@@ -2,16 +2,16 @@
 //! plus repeat-offender decay scoring that boosts the ranker.
 //!
 //! Time-dependent functions take `now` as epoch seconds (`None` = real now) so
-//! tests are deterministic. The advisory file lock and oversized-line/doubling
-//! reader optimizations are simplified here (documented in PORT_NOTES); the
-//! observable results match for realistic append-only history files.
+//! tests are deterministic. The reader is a simple line scan (no
+//! oversized-line/doubling optimizations); results are the same for realistic
+//! append-only history files.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::fence::fence;
 use crate::fs::normalize_path;

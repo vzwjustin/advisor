@@ -27,7 +27,7 @@ Review the following files for correctness defects, race conditions, error-handl
 ## How to work
 1. Read each file in the batch.
 2. For each defect you find, build a finding object with these fields:
-   - `file`: path:line_number (e.g. ``advisor/foo.py:42``)
+   - `file`: path:line_number (e.g. ``src/foo.rs:42``)
    - `severity`: one of ``CRITICAL``, ``HIGH``, ``MEDIUM``, ``LOW``
    - `description`: one paragraph on what the bug is
    - `evidence`: the relevant code or proof (1–3 lines)
@@ -40,7 +40,7 @@ Review the following files for correctness defects, race conditions, error-handl
   "runner_id": "{runner_id}",
   "findings": [
     {{
-      "file": "advisor/foo.py:42",
+      "file": "src/foo.rs:42",
       "severity": "HIGH",
       "description": "Brief description of the bug.",
       "evidence": "Lines of code or trace proving the defect.",

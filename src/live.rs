@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub const LIVE_DIR_NAME: &str = ".advisor";
 pub const LIVE_SUBDIR: &str = "live";
@@ -271,11 +271,7 @@ fn is_leap(y: u32) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
 }
 fn days_in_year(y: u32) -> u32 {
-    if is_leap(y) {
-        366
-    } else {
-        365
-    }
+    if is_leap(y) { 366 } else { 365 }
 }
 fn days_in_month(y: u32, m: u32) -> u32 {
     match m {

@@ -245,7 +245,7 @@ pub fn build_advisor_prompt(config: &TeamConfig, history_block: &str) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{default_team_config, TeamConfigInput};
+    use crate::config::{TeamConfigInput, default_team_config};
 
     fn minimal() -> TeamConfig {
         let mut i = TeamConfigInput::new("/repo");

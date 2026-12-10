@@ -1,9 +1,4 @@
-//! `advisor` CLI binary (Rust port — in progress).
-//!
-//! Only the subcommands whose behavior has been ported and parity-verified are
-//! wired up here. The full argparse surface (see RUST_PORT_PLAN.md §2) is being
-//! migrated incrementally; until then the Python CLI remains the reference
-//! implementation and ships alongside this binary.
+//! `advisor` CLI binary: argument parsing (clap) and the subcommand handlers.
 
 use std::collections::HashSet;
 use std::io::{IsTerminal, Read, Write};
@@ -12,22 +7,23 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+use advisor::Finding;
 use advisor::audit::AuditCheckpoint;
 use advisor::baseline::{
     diff_against_baseline, filter_against_baseline, findings_to_entries, read_baseline,
     write_baseline,
 };
 use advisor::codex_skill::build_codex_runner_prompt;
-use advisor::config::{default_team_config, TeamConfigInput};
+use advisor::config::{TeamConfigInput, default_team_config};
 use advisor::fence::sanitize_inline;
 use advisor::focus::{
-    self, create_focus_batches, create_focus_tasks, FocusBatch, FocusTask, DEFAULT_TASK_PROMPT,
+    self, DEFAULT_TASK_PROMPT, FocusBatch, FocusTask, create_focus_batches, create_focus_tasks,
 };
 use advisor::fs::normalize_path;
 use advisor::install::{
-    codex_cli_available, get_installed_skill_version, get_status, install, install_skill,
-    install_update_skill, load_changelog_sections, load_release_notes, uninstall_nudge,
-    uninstall_skill, uninstall_update_skill, InstallAction, NUDGE_BODY,
+    InstallAction, NUDGE_BODY, codex_cli_available, get_installed_skill_version, get_status,
+    install, install_skill, install_update_skill, load_changelog_sections, load_release_notes,
+    uninstall_nudge, uninstall_skill, uninstall_update_skill,
 };
 use advisor::jsonutil::ensure_ascii;
 use advisor::live::{append_event, latest_seq, live_events_path, load_recent_events};
@@ -37,9 +33,8 @@ use advisor::orchestrate::runner_prompts::build_runner_pool_prompt;
 use advisor::orchestrate::verify_dispatch::build_verify_dispatch_prompt;
 use advisor::presets;
 use advisor::rank::{self, load_advisorignore, path_matches_file_types, rank_files_with_base};
-use advisor::style::{ignore_sigpipe, writeln_stdout, StdoutWrite};
-use advisor::verify::{parse_findings_from_text, INCOMPLETE_FILE_PATH};
-use advisor::Finding;
+use advisor::style::{StdoutWrite, ignore_sigpipe, writeln_stdout};
+use advisor::verify::{INCOMPLETE_FILE_PATH, parse_findings_from_text};
 
 /// Print to stdout; return exit 0 when the downstream pipe closed early (PR #1).
 macro_rules! outln {
@@ -70,7 +65,7 @@ const STDIN_LIMIT: usize = 50 * 1024 * 1024;
 #[command(
     name = "advisor",
     version,
-    about = "Opus-led code-review-and-fix pipeline for Claude Code (Rust port, in progress)"
+    about = "Opus-led code-review-and-fix pipeline for Claude Code"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -392,7 +387,7 @@ enum Command {
         #[arg(long)]
         quiet: bool,
     },
-    /// Self-upgrade advisor-agent to the latest PyPI release.
+    /// Self-upgrade advisor to the latest GitHub release (via `cargo install`).
     Update {
         /// Skip confirmation prompt.
         #[arg(long)]
@@ -421,6 +416,16 @@ enum Command {
         /// Suppress startup banner.
         #[arg(long)]
         quiet: bool,
+    },
+    /// CI gate: exit 4 if a SARIF file has a finding at/above the threshold.
+    #[command(name = "sarif-gate")]
+    SarifGate {
+        /// SARIF 2.1.0 file to check.
+        #[arg(default_value = "advisor.sarif")]
+        file: String,
+        /// Severity threshold (default: $ADVISOR_FAIL_ON, else never).
+        #[arg(long = "fail-on", value_parser = ["never", "low", "medium", "high", "critical"])]
+        fail_on: Option<String>,
     },
     /// Emit a Codex-flavored dispatch CSV (one row per runner batch).
     #[command(name = "codex-plan-csv")]
@@ -700,6 +705,7 @@ fn main() -> ExitCode {
             file_types,
             context,
         }),
+        Command::SarifGate { file, fail_on } => cmd_sarif_gate(&file, fail_on),
         Command::CodexPlanCsv {
             target,
             file_types,
@@ -868,8 +874,8 @@ fn cmd_history_append(
     }
     let default_run_id = run_id.unwrap_or_else(advisor::history::new_run_id);
     let default_run_id = default_run_id.trim().to_string();
-    // Default timestamp = now (seconds precision; explicit timestamps recommended
-    // for reproducible writes — see PORT_NOTES re microsecond-precision default).
+    // Default timestamp = now (seconds precision; pass explicit timestamps for
+    // reproducible writes).
     let default_ts = advisor::history::entry_now("", "LOW", "", "CONFIRMED", "").timestamp;
     let mut entries = Vec::new();
     for p in &payloads {
@@ -1683,7 +1689,9 @@ fn cmd_baseline(action: BaselineAction) -> ExitCode {
                 .map(parse_findings_input)
                 .unwrap_or_default();
             if findings.is_empty() && from_file.is_none() && std::io::stdin().is_terminal() {
-                eprintln!("✗ baseline create: no findings on stdin and no --from FILE; refusing to overwrite baseline with zero findings");
+                eprintln!(
+                    "✗ baseline create: no findings on stdin and no --from FILE; refusing to overwrite baseline with zero findings"
+                );
                 return ExitCode::from(2);
             }
             let entries = findings_to_entries(&findings);
@@ -1821,6 +1829,38 @@ fn fail_on_exit(threshold: &str, findings: &[Finding]) -> Option<u8> {
     } else {
         None
     }
+}
+
+/// `advisor sarif-gate`: exit 0 (pass), 2 (unreadable SARIF) or 4 (tripped).
+/// Messages use the GitHub Actions `::error::` annotation format.
+fn cmd_sarif_gate(file: &str, fail_on: Option<String>) -> ExitCode {
+    let threshold = fail_on
+        .or_else(|| std::env::var("ADVISOR_FAIL_ON").ok())
+        .unwrap_or_else(|| "never".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    let Some(gate) = advisor::sarif::fail_on_rank(&threshold) else {
+        return ExitCode::SUCCESS;
+    };
+    let doc = std::fs::read_to_string(file)
+        .map_err(|e| e.to_string())
+        .and_then(|text| {
+            serde_json::from_str::<serde_json::Value>(&text).map_err(|e| e.to_string())
+        });
+    let doc = match doc {
+        Ok(doc) => doc,
+        Err(e) => {
+            outln!("::error::advisor fail-on: cannot read {file}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if advisor::sarif::sarif_gate_tripped(&doc, gate) {
+        outln!(
+            "::error::advisor fail-on={threshold} tripped: at least one finding at/above the threshold (see Code Scanning)"
+        );
+        return ExitCode::from(4);
+    }
+    ExitCode::SUCCESS
 }
 
 /// Write a SARIF doc for `findings`. Mirrors `_write_sarif` (returns Some(exit)
@@ -2153,72 +2193,55 @@ fn banner(text: &str, width: usize) -> String {
     )
 }
 
-fn detect_install_method() -> Option<(String, Vec<String>)> {
+/// Root of the checkout this binary was built in, when it runs from
+/// `<repo>/target/{debug,release}` (a dev build).
+fn dev_checkout_root() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let exe_dir = exe.parent()?;
-
-    let is_local_target = exe_dir.ends_with("debug") || exe_dir.ends_with("release");
-    let has_cargo_toml = std::path::Path::new("Cargo.toml").exists();
-
-    if is_local_target || has_cargo_toml {
-        return Some((
-            "cargo install --path .".to_string(),
-            vec![
-                "cargo".to_string(),
-                "install".to_string(),
-                "--path".to_string(),
-                ".".to_string(),
-            ],
-        ));
+    let profile_dir = exe.parent()?;
+    if !(profile_dir.ends_with("debug") || profile_dir.ends_with("release")) {
+        return None;
     }
+    let root = profile_dir.parent()?.parent()?;
+    root.join("Cargo.toml").exists().then(|| root.to_path_buf())
+}
 
-    let exe_path_str = exe.to_string_lossy().to_string();
-    if exe_path_str.contains(".cargo") {
-        return Some((
-            "cargo install advisor-rs".to_string(),
-            vec![
-                "cargo".to_string(),
-                "install".to_string(),
-                "advisor-rs".to_string(),
-            ],
+/// The `cargo install` invocation that upgrades this binary: a dev build
+/// reinstalls from its own checkout, anything else installs release `tag`
+/// from GitHub.
+fn upgrade_command(tag: Option<&str>) -> Option<Vec<String>> {
+    let mut cmd: Vec<String> = ["cargo", "install", "--locked", "--force"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if let Some(root) = dev_checkout_root() {
+        cmd.push("--path".into());
+        cmd.push(root.to_string_lossy().into_owned());
+    } else {
+        cmd.push("--git".into());
+        cmd.push(format!(
+            "https://github.com/{}",
+            advisor::install::RELEASE_REPO
         ));
+        cmd.push("--tag".into());
+        cmd.push(format!("v{}", tag?));
     }
-
-    Some((
-        "cargo install advisor-rs".to_string(),
-        vec![
-            "cargo".to_string(),
-            "install".to_string(),
-            "advisor-rs".to_string(),
-        ],
-    ))
+    Some(cmd)
 }
 
 fn cmd_update(yes: bool, quiet: bool, json: bool) -> ExitCode {
     let current = advisor::resolve_version();
-    let method = detect_install_method();
-    if method.is_none() {
-        eprintln!(
-            "{}",
-            error_box(
-                "Could not auto-detect install method. Upgrade manually:\n  cargo install advisor-rs"
-            )
-        );
-        return ExitCode::from(1);
-    }
-    let (label, cmd) = method.unwrap();
 
     if !quiet && !json {
         outln!(
             "  {}",
             paint(
-                &format!("checking PyPI for advisor-agent (current: v{current})..."),
+                &format!("checking GitHub releases for advisor (current: v{current})..."),
                 "2"
             )
         );
     }
 
-    let latest = advisor::install::fetch_pypi_latest_version("advisor-agent", 5);
+    let latest = advisor::install::fetch_latest_release_version(5);
     let remote_changelog = advisor::install::fetch_remote_changelog(
         "https://raw.githubusercontent.com/vzwjustin/advisor/main/CHANGELOG.md",
         5,
@@ -2235,10 +2258,7 @@ fn cmd_update(yes: bool, quiet: bool, json: bool) -> ExitCode {
         if !quiet && !json {
             outln!(
                 "  {}",
-                paint(
-                    "(offline — preview unavailable, will run upgrade anyway)",
-                    "2"
-                )
+                paint("(offline — release preview unavailable)", "2")
             );
         }
     } else if new_sections.is_empty() {
@@ -2248,13 +2268,24 @@ fn cmd_update(yes: bool, quiet: bool, json: bool) -> ExitCode {
             if lat_newer {
                 if !quiet && !json {
                     outln!();
-                    outln!("  {}", paint(&format!("(changelog preview unavailable — PyPI shows v{lat} newer than v{current})"), "2"));
+                    outln!(
+                        "  {}",
+                        paint(
+                            &format!(
+                                "(changelog preview unavailable — GitHub shows v{lat} newer than v{current})"
+                            ),
+                            "2"
+                        )
+                    );
                 }
             } else {
                 if !quiet && !json {
                     let check = glyph("✓", "[OK]");
                     let msg = if cur_newer {
-                        format!("  {} ahead of published v{lat} (current: v{current} — dev or unreleased)", ok(&check))
+                        format!(
+                            "  {} ahead of published v{lat} (current: v{current} — dev or unreleased)",
+                            ok(&check)
+                        )
                     } else {
                         format!(
                             "  {} already on the latest published version (v{lat})",
@@ -2328,8 +2359,23 @@ fn cmd_update(yes: bool, quiet: bool, json: bool) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let target_version = latest
+        .clone()
+        .or_else(|| new_sections.first().map(|(v, _, _)| v.clone()));
+    let Some(cmd) = upgrade_command(target_version.as_deref()) else {
+        eprintln!(
+            "{}",
+            error_box(&format!(
+                "Could not determine the latest release (offline?). Upgrade manually:\n  cargo install --locked --force --git https://github.com/{}",
+                advisor::install::RELEASE_REPO
+            ))
+        );
+        return ExitCode::from(1);
+    };
+    let label = cmd.join(" ");
+
     if !yes && std::io::stdin().is_terminal() {
-        print!("\n  Proceed with `{label}` upgrade? [Y/n] ");
+        print!("\n  Proceed with `{label}`? [Y/n] ");
         let mut input = String::new();
         let _ = std::io::stdout().flush();
         if std::io::stdin().read_line(&mut input).is_err() {
@@ -2345,7 +2391,7 @@ fn cmd_update(yes: bool, quiet: bool, json: bool) -> ExitCode {
 
     if !quiet {
         outln!();
-        outln!("{}", cta(&label, &cmd.join(" ")));
+        outln!("{}", cta("upgrading", &label));
     }
 
     let mut upgrade_cmd = std::process::Command::new(&cmd[0]);

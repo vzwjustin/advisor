@@ -1,19 +1,20 @@
 //! Port of the terminal-styling helpers in `advisor/_style.py`.
 //!
-//! This first slice ports [`strip_ansi`] — the function used to sanitize
-//! untrusted text (e.g. paths echoed from a target repo) before it is printed.
-//! The remaining color/glyph/box helpers are tracked in PORT_NOTES.md.
+//! [`strip_ansi`] sanitizes untrusted text (e.g. paths echoed from a target
+//! repo) before it is printed; [`writeln_stdout`] and [`ignore_sigpipe`] keep a
+//! closed pipe from panicking the CLI. The color/glyph/box helpers live in
+//! `main.rs`.
 
 use std::io::{self, Write};
 
-use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::LazyLock;
 
 /// Ignore `SIGPIPE` on Unix so writes to a closed downstream pipe return
 /// [`io::ErrorKind::BrokenPipe`] instead of terminating the process.
 #[cfg(unix)]
 pub fn ignore_sigpipe() {
-    extern "C" {
+    unsafe extern "C" {
         fn signal(signum: i32, handler: usize) -> usize;
     }
     const SIGPIPE: i32 = 13;
@@ -58,7 +59,7 @@ pub fn writeln_stdout(text: &str) -> StdoutWrite {
 // Matches CSI sequences (`\x1b[ ... letter`) and OSC sequences
 // (`\x1b] ... BEL|ESC\`). Mirrors `_ANSI_STRIP_RE` in the Python source:
 //   r"\x1b\[[\d;?]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
-static ANSI_STRIP_RE: Lazy<Regex> = Lazy::new(|| {
+static ANSI_STRIP_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\x1b\[[\d;?]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
         .expect("ANSI strip regex is a valid compile-time constant")
 });
