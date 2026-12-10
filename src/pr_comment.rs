@@ -55,6 +55,11 @@ fn escape_inline_code(text: &str) -> String {
 /// defuse links/images (`[`/`]`, with `\` doubled so an input backslash cannot
 /// cancel the escape), @mentions, and block markers that start a later line
 /// (a ``` line would open a fence that swallows `</details>`).
+///
+/// Text inside backtick code spans shows the escapes literally (`args\[1\]`,
+/// `@<!---->property`), because CommonMark renders code spans verbatim. This is
+/// on purpose: passing code spans through raw would let an unbalanced backtick
+/// reopen link and mention injection.
 fn escape_markdown(text: &str) -> String {
     let text = escape_html(text)
         .replace("\r\n", "\n")

@@ -350,12 +350,15 @@ fn host_header_allowed(host_header: &str, bound_port: u16) -> bool {
 
 // A cross-site page can fire simple GETs (`fetch(url, {mode: 'no-cors'})`) that pass the
 // Host check; the response is unreadable but /api/plan would still walk the tree.
-fn cross_site_request(sec_fetch_site: &str, origin: &str, bound_port: u16) -> bool {
-    sec_fetch_site.eq_ignore_ascii_case("cross-site")
-        || (!origin.is_empty()
-            && !origin
-                .strip_prefix("http://")
-                .is_some_and(|host| host_header_allowed(host, bound_port)))
+// The static page routes stay reachable so links to the dashboard from other sites work.
+fn cross_site_request(route: &str, sec_fetch_site: &str, origin: &str, bound_port: u16) -> bool {
+    let static_page = matches!(route, "/" | "/index.html") || route.starts_with("/static/");
+    !static_page
+        && (sec_fetch_site.eq_ignore_ascii_case("cross-site")
+            || (!origin.is_empty()
+                && !origin
+                    .strip_prefix("http://")
+                    .is_some_and(|host| host_header_allowed(host, bound_port))))
 }
 
 // Cursor for the next poll, taken from the events actually returned: a token from a
@@ -411,19 +414,24 @@ fn handle_get(
             .unwrap_or_default()
     };
 
-    if !host_header_allowed(&header("Host"), bound_port)
-        || cross_site_request(&header("Sec-Fetch-Site"), &header("Origin"), bound_port)
-    {
-        send_json(request, 403, &json!({"error": "forbidden"}));
-        return;
-    }
-
     let url_str = request.url();
     let mut parts = url_str.splitn(2, '?');
     let route = parts.next().unwrap_or("/");
     let route_owned = route.to_string();
     let query_str = parts.next().unwrap_or("");
     let qs = parse_query(query_str);
+
+    if !host_header_allowed(&header("Host"), bound_port)
+        || cross_site_request(
+            &route_owned,
+            &header("Sec-Fetch-Site"),
+            &header("Origin"),
+            bound_port,
+        )
+    {
+        send_json(request, 403, &json!({"error": "forbidden"}));
+        return;
+    }
 
     match route_owned.as_str() {
         "/" | "/index.html" => {
@@ -743,18 +751,55 @@ mod tests {
 
     #[test]
     fn test_cross_site_request_rejected() {
+        let api = "/api/plan";
         // Same-origin fetch / address-bar navigation / non-browser client.
-        assert!(!cross_site_request("same-origin", "", 7070));
-        assert!(!cross_site_request("none", "", 7070));
-        assert!(!cross_site_request("", "", 7070));
-        assert!(!cross_site_request("", "http://127.0.0.1:7070", 7070));
-        assert!(!cross_site_request("", "http://localhost:7070", 7070));
+        assert!(!cross_site_request(api, "same-origin", "", 7070));
+        assert!(!cross_site_request(api, "none", "", 7070));
+        assert!(!cross_site_request(api, "", "", 7070));
+        assert!(!cross_site_request(api, "", "http://127.0.0.1:7070", 7070));
+        assert!(!cross_site_request(api, "", "http://localhost:7070", 7070));
         // A foreign page: Sec-Fetch-Site and/or a foreign or opaque Origin.
-        assert!(cross_site_request("cross-site", "", 7070));
-        assert!(cross_site_request("Cross-Site", "", 7070));
-        assert!(cross_site_request("", "https://evil.example", 7070));
-        assert!(cross_site_request("", "http://localhost:9999", 7070));
-        assert!(cross_site_request("", "null", 7070));
+        assert!(cross_site_request(api, "cross-site", "", 7070));
+        assert!(cross_site_request(api, "Cross-Site", "", 7070));
+        assert!(cross_site_request(api, "", "https://evil.example", 7070));
+        assert!(cross_site_request(api, "", "http://localhost:9999", 7070));
+        assert!(cross_site_request(api, "", "null", 7070));
+    }
+
+    #[test]
+    fn test_cross_site_navigation_serves_page_but_not_api() {
+        use std::io::{BufRead, Write};
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = plan_state(dir.path());
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let mut cache: PlanCache = None;
+        for (path, want) in [
+            ("/", "200"),
+            ("/index.html", "200"),
+            ("/static/app.js", "200"),
+            ("/api/plan", "403"),
+            ("/api/history", "403"),
+        ] {
+            let client = std::thread::spawn(move || {
+                let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                write!(
+                    s,
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                     Sec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let mut status = String::new();
+                std::io::BufReader::new(s).read_line(&mut status).unwrap();
+                status
+            });
+            handle_get(&state, server.recv().unwrap(), port, &mut cache);
+            let status = client.join().unwrap();
+            assert!(
+                status.starts_with(&format!("HTTP/1.1 {want}")),
+                "{path}: {status}"
+            );
+        }
     }
 
     #[test]

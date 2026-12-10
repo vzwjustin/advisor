@@ -7,11 +7,12 @@
 //!   space, invisibles dropped).
 //! - [`fence`] wraps a payload in a code fence it provably cannot escape.
 
-/// Canonical line-break code points. `str.splitlines()` in Python treats all
-/// of these as line breaks; each is replaced with a single space. The list and
-/// order match `_LINEBREAK_TO_SPACE` in the Python source. (Note: a literal
-/// ASCII space and U+00A0 NBSP are included in the Python tuple and replaced
-/// with a space — preserved here for byte parity.)
+/// Canonical line-break code points; each is replaced with a single space.
+/// A superset of `_LINEBREAK_TO_SPACE` in the Python source: its entries come
+/// first in the same order, followed by the remaining `str.splitlines()` breaks
+/// (FS/GS/RS, LS, PS) that the Python tuple missed. (Note: a literal ASCII
+/// space and U+00A0 NBSP are included in the Python tuple and replaced with a
+/// space — preserved here for byte parity.)
 const LINEBREAK_TO_SPACE: &[char] = &[
     '\u{000D}', // \r  (note: the "\r\n" pair is handled char-by-char; result is identical)
     '\u{000A}', // \n
