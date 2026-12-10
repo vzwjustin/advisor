@@ -1037,7 +1037,8 @@ fn slash_pattern_to_regex(pattern: &str) -> Option<String> {
             j += 1;
         }
     }
-    parts.push('$');
+    // A directory pattern (`docs/gen`, `docs/gen/`) also covers everything under it.
+    parts.push_str("(?:/.*)?$");
     Some(parts)
 }
 
@@ -1196,14 +1197,14 @@ fn compile_ignore_patterns(patterns: &[String]) -> Vec<Matcher> {
             None
         };
 
-        let slash_re =
-            if pattern.contains('/') && !pattern.contains("**") && !pattern.ends_with('/') {
-                compile_or_inert(slash_pattern_to_regex(pattern))
-            } else {
-                None
-            };
+        let slash_trimmed = pattern.trim_end_matches('/');
+        let slash_re = if slash_trimmed.contains('/') && !pattern.contains("**") {
+            compile_or_inert(slash_pattern_to_regex(slash_trimmed))
+        } else {
+            None
+        };
 
-        let dir_re = if pattern.ends_with('/') && !pattern.contains("**") {
+        let dir_re = if pattern.ends_with('/') && !pattern.contains("**") && slash_re.is_none() {
             let trimmed = pattern.trim_end_matches('/');
             if quantifier_ok(trimmed, MAX_GLOB_QUANTIFIERS) {
                 Some(
@@ -1569,5 +1570,23 @@ mod scan_root_tests {
             .find(|f| f.path.ends_with("test_a.py"))
             .unwrap();
         assert!(src.priority > test.priority || test.priority == 1);
+    }
+}
+
+#[cfg(test)]
+mod ignore_dir_pattern_tests {
+    use super::*;
+
+    #[test]
+    fn slash_patterns_cover_everything_under_the_directory() {
+        for pat in ["docs/gen/", "docs/gen", "docs/*"] {
+            let m = compile_ignore_patterns(&[pat.to_string()]);
+            assert!(matches_compiled("docs/gen/b.py", &m), "{pat}");
+            assert!(matches_compiled("docs/gen/deep/c.py", &m), "{pat}");
+        }
+        let m = compile_ignore_patterns(&["docs/gen/".to_string()]);
+        assert!(!matches_compiled("docs/keep/k.py", &m));
+        assert!(!matches_compiled("docs/generated/k.py", &m));
+        assert!(!matches_compiled("src/docs/gen/x.py", &m));
     }
 }

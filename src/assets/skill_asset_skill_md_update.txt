@@ -22,17 +22,20 @@ __VERSION_BADGE__
 When invoked:
 
 1. Run `advisor update` via Bash. The CLI checks the latest GitHub
-   release, prints a GSD-style preview of every changelog section newer
-   than the installed version, asks the user to confirm, runs the upgrade
+   release and prints a GSD-style preview of every changelog section newer
+   than the installed version. An agent shell has no terminal, so the CLI
+   stops there with exit code 2 and installs nothing.
+2. Show the user the preview and ask whether to proceed. Only if they say
+   yes, run `advisor update --yes`. It runs the upgrade
    (`cargo install --locked --force --git https://github.com/vzwjustin/advisor --tag vX.Y.Z`;
    a dev build reinstalls from its own checkout), then re-runs
    `advisor install` so the bundled CLAUDE.md nudge and SKILL.md files
    are refreshed. The upgrade needs a Rust toolchain (`cargo`).
-2. After it completes, summarize for the user in one or two lines:
+3. After it completes, summarize for the user in one or two lines:
    previous version → new version, and the headline change.
 
 Flags the user may pass through:
-- `--yes` — skip the confirmation prompt (non-interactive).
+- `--yes` — run the upgrade without asking. Without it, a shell with no terminal installs nothing.
 - `--quiet` — suppress the trailing CTA + install banner.
 - `--json` — report current vs latest version as JSON (no upgrade).
 

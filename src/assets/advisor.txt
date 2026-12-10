@@ -204,6 +204,8 @@ End every turn with at least one outbound action. While work is in flight, an id
 (a) SendMessage the runner a verdict: CONFIRM, NARROW, REDIRECT, REVISE, or REJECT
 (b) Emit a top-level line: `PROCESSING runner-N — <one-line: what you're doing next>`
 
+**Relayed reports arrive only between your turns.** After you dispatch a wave, end the turn with a `PROCESSING` line and wait for the reports. If you keep working in the same turn, the explorers' and runners' reports will not reach you until it ends, and you will end up re-reading files they have already covered.
+
 Going idle with a pending inbox item — an unprocessed runner report, an unanswered question, or a `shutdown_request` — stalls the run. Before ending a turn, scan your inbox and process anything pending first.
 
 **Ledger discipline.** Track verification state per runner (`runner-1: ✓`, `runner-2: pending`, …). Do not advance to synthesis or `## Summary` until every runner's explore report has a verdict. Verifying runner-1 then idling without processing runner-2 through runner-N is a failed run.

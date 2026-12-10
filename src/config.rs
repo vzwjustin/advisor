@@ -231,6 +231,22 @@ pub fn read_stdin_if_available(default: &str, cap: usize) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+/// Read all of piped stdin, waiting for the writer to finish. Used for an
+/// explicit `--context -`, where the caller asked for stdin: a slow producer
+/// must not be mistaken for an empty pipe. A terminal still returns `default`
+/// instead of waiting for the user to type.
+pub fn read_stdin_blocking(default: &str, cap: usize) -> String {
+    if std::io::stdin().is_terminal() {
+        return default.to_string();
+    }
+    let mut buf = Vec::new();
+    let _ = std::io::Read::read_to_end(
+        &mut std::io::stdin().take(cap.try_into().unwrap_or(u64::MAX)),
+        &mut buf,
+    );
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 #[cfg(unix)]
 fn stdin_has_data() -> bool {
     use std::os::unix::io::AsRawFd;
@@ -256,7 +272,7 @@ fn stdin_has_data() -> bool {
 pub fn resolve_cli_context(raw: Option<&str>) -> String {
     match raw {
         None | Some("") => String::new(),
-        Some("-") => read_stdin_if_available("", STDIN_READ_LIMIT),
+        Some("-") => read_stdin_blocking("", STDIN_READ_LIMIT),
         Some(s) => s.to_string(),
     }
 }

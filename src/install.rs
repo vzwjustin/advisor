@@ -220,6 +220,29 @@ fn read_text_capped(path: &Path, max_bytes: usize) -> Result<String, std::io::Er
     Ok(s.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
+/// Like [`read_text_capped`], but refuses a file that is not valid UTF-8
+/// instead of replacing the bad bytes: this is the user's own `CLAUDE.md`, and
+/// rewriting it must not silently corrupt it.
+fn read_text_strict(path: &Path, max_bytes: usize) -> Result<String, std::io::Error> {
+    let data = std::fs::read(path)?;
+    if data.len() > max_bytes {
+        return Err(std::io::Error::other(format!(
+            "file {} exceeds {max_bytes} byte cap — refusing to load",
+            path.display()
+        )));
+    }
+    let s = String::from_utf8(data).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} is not valid UTF-8 — refusing to rewrite it",
+                path.display()
+            ),
+        )
+    })?;
+    Ok(s.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
 /// Mode for every file the installer writes (CLAUDE.md, SKILL.md files, the
 /// update-check cache). Set with fchmod, so the umask does not change it.
 const INSTALLED_FILE_MODE: u32 = 0o644;
@@ -541,11 +564,20 @@ pub fn install(path: Option<&Path>, body: &str) -> Result<InstallResult, std::io
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let current = match read_text_capped(&target, CLAUDE_MD_MAX_BYTES) {
+    let current = match read_text_strict(&target, CLAUDE_MD_MAX_BYTES) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
+    if current.contains(START_MARKER) && !current.contains(END_MARKER) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} has an advisor start marker but no end marker; remove the `{START_MARKER}` line (and any old advisor text after it) by hand, then run `advisor install` again",
+                target.display()
+            ),
+        ));
+    }
     let (new_contents, action) = apply_nudge(&current, body);
     if action != InstallAction::Unchanged {
         atomic_write(&target, &new_contents, strict)?;
@@ -560,7 +592,7 @@ pub fn install(path: Option<&Path>, body: &str) -> Result<InstallResult, std::io
 pub fn uninstall_nudge(path: Option<&Path>) -> Result<InstallResult, std::io::Error> {
     let (target, strict) = install_target(path, default_claude_md, "nudge")?;
     reject_parent_file(&target)?;
-    let current = match read_text_capped(&target, CLAUDE_MD_MAX_BYTES) {
+    let current = match read_text_strict(&target, CLAUDE_MD_MAX_BYTES) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(InstallResult {
@@ -1380,5 +1412,32 @@ mod tests {
         assert!(!cache_file.exists());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+}
+
+#[cfg(test)]
+mod claude_md_safety_tests {
+    use super::*;
+
+    #[test]
+    fn install_refuses_orphan_start_marker_and_leaves_file_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("CLAUDE.md");
+        let original = format!("mine\n{START_MARKER}\nold body\n\nmy notes after\n");
+        std::fs::write(&p, &original).unwrap();
+        let err = install(Some(&p), "body").unwrap_err();
+        assert!(err.to_string().contains("no end marker"), "{err}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), original);
+    }
+
+    #[test]
+    fn install_and_uninstall_refuse_non_utf8_claude_md() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("CLAUDE.md");
+        let bytes = b"caf\xe9 notes\n".to_vec();
+        std::fs::write(&p, &bytes).unwrap();
+        assert!(install(Some(&p), "body").is_err());
+        assert!(uninstall_nudge(Some(&p)).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), bytes);
     }
 }

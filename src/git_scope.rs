@@ -18,6 +18,28 @@ static REF_ALLOWED: LazyLock<Regex> =
 
 /// Run `git <args>` in `cwd`, returning non-empty stdout lines. Mirrors `_run_git`.
 fn run_git(cwd: &Path, args: &[&str]) -> Result<Vec<String>, String> {
+    let stdout = run_git_bytes(cwd, args)?;
+    let stdout = String::from_utf8_lossy(&stdout);
+    Ok(stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.to_string())
+        .collect())
+}
+
+/// Run `git <args>` (which must include `-z`) and return the NUL-separated
+/// entries as raw bytes. Without `-z`, git quotes non-ASCII names
+/// (`"caf\303\251.py"`), which never match a file on disk.
+fn run_git_z(cwd: &Path, args: &[&str]) -> Result<Vec<Vec<u8>>, String> {
+    let stdout = run_git_bytes(cwd, args)?;
+    Ok(stdout
+        .split(|b| *b == 0)
+        .filter(|e| !e.is_empty())
+        .map(|e| e.to_vec())
+        .collect())
+}
+
+fn run_git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let mut child = match Command::new("git")
         .args(args)
         .current_dir(cwd)
@@ -111,12 +133,7 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<Vec<String>, String> {
             GIT_MAX_STDOUT_BYTES / (1024 * 1024)
         ));
     }
-    let stdout = String::from_utf8_lossy(&stdout);
-    Ok(stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.to_string())
-        .collect())
+    Ok(stdout)
 }
 
 fn repo_root(cwd: &Path) -> Result<PathBuf, String> {
@@ -129,10 +146,17 @@ fn repo_root(cwd: &Path) -> Result<PathBuf, String> {
 
 /// Convert repo-relative paths to absolute, keeping only existing files under
 /// the repo root. Mirrors `_resolve_files`.
-fn resolve_files(repo: &Path, rel_paths: &[String]) -> Vec<String> {
+fn resolve_files(repo: &Path, rel_paths: &[Vec<u8>]) -> Vec<String> {
     let resolved_root = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
     let mut out = Vec::new();
     for rel in rel_paths {
+        #[cfg(unix)]
+        let rel = {
+            use std::os::unix::ffi::OsStrExt;
+            std::path::Path::new(std::ffi::OsStr::from_bytes(rel))
+        };
+        #[cfg(not(unix))]
+        let rel = std::path::PathBuf::from(String::from_utf8_lossy(rel).into_owned());
         let p = repo.join(rel);
         if !p.is_file() {
             continue;
@@ -148,14 +172,14 @@ fn resolve_files(repo: &Path, rel_paths: &[String]) -> Vec<String> {
 /// Files changed between `ref` and the working tree. Mirrors `files_since`.
 pub fn files_since(target: &Path, git_ref: &str) -> Result<Vec<String>, String> {
     let repo = repo_root(target)?;
-    let lines = run_git(&repo, &["diff", "--name-only", git_ref, "--"])?;
+    let lines = run_git_z(&repo, &["diff", "--name-only", "-z", git_ref, "--"])?;
     Ok(resolve_files(&repo, &lines))
 }
 
 /// Files currently staged. Mirrors `files_staged`.
 pub fn files_staged(target: &Path) -> Result<Vec<String>, String> {
     let repo = repo_root(target)?;
-    let lines = run_git(&repo, &["diff", "--name-only", "--cached", "--"])?;
+    let lines = run_git_z(&repo, &["diff", "--name-only", "-z", "--cached", "--"])?;
     Ok(resolve_files(&repo, &lines))
 }
 
@@ -163,7 +187,7 @@ pub fn files_staged(target: &Path) -> Result<Vec<String>, String> {
 pub fn files_branch(target: &Path, base_ref: &str) -> Result<Vec<String>, String> {
     let repo = repo_root(target)?;
     let spec = format!("{base_ref}...HEAD");
-    let lines = run_git(&repo, &["diff", "--name-only", &spec, "--"])?;
+    let lines = run_git_z(&repo, &["diff", "--name-only", "-z", &spec, "--"])?;
     Ok(resolve_files(&repo, &lines))
 }
 
@@ -261,5 +285,43 @@ mod tests {
         let t = Path::new(".");
         assert!(resolve_git_scope(t, Some("main"), true, None).is_err());
         assert!(resolve_git_scope(t, None, false, None).unwrap().is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod non_ascii_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn staged_and_since_keep_non_ascii_and_spaced_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        git(d, &["init", "-q", "."]);
+        std::fs::write(d.join("base.py"), "x=1\n").unwrap();
+        git(d, &["add", "."]);
+        git(d, &["commit", "-q", "-m", "base"]);
+        std::fs::write(d.join("café.py"), "y=1\n").unwrap();
+        std::fs::write(d.join("with space.py"), "z=1\n").unwrap();
+        git(d, &["add", "."]);
+        let staged = files_staged(d).unwrap();
+        assert_eq!(staged.len(), 2, "{staged:?}");
+        assert!(staged.iter().any(|p| p.ends_with("café.py")));
+        git(d, &["commit", "-q", "-m", "more"]);
+        let since = files_since(d, "HEAD~1").unwrap();
+        assert_eq!(since.len(), 2, "{since:?}");
     }
 }
