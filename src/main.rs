@@ -138,10 +138,10 @@ enum Command {
         /// Emit the report as JSON.
         #[arg(long)]
         json: bool,
-        /// Write in-batch findings as SARIF 2.1.0 to PATH.
+        /// Write findings (in-batch and out-of-batch) as SARIF 2.1.0 to PATH.
         #[arg(long)]
         sarif: Option<String>,
-        /// Exit 4 if any in-batch finding meets/exceeds LEVEL.
+        /// Exit 4 if any finding (in-batch or out-of-batch) meets/exceeds LEVEL.
         #[arg(long = "fail-on", default_value = "never", value_parser = ["never", "low", "medium", "high", "critical"])]
         fail_on: String,
         /// Output format.
@@ -1992,13 +1992,14 @@ fn cmd_audit(args: AuditArgs) -> ExitCode {
         String::from_utf8_lossy(&buf).into_owned()
     } else {
         let p = Path::new(&args.transcript);
-        let bytes = match std::fs::read(p) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("✗ {e}");
-                return ExitCode::from(2);
-            }
-        };
+        // Bounded read (like stdin): never load more than the cap + 1 byte.
+        let mut bytes = Vec::new();
+        if let Err(e) = std::fs::File::open(p)
+            .and_then(|f| f.take((STDIN_LIMIT + 1) as u64).read_to_end(&mut bytes))
+        {
+            eprintln!("✗ {e}");
+            return ExitCode::from(2);
+        }
         if bytes.len() > STDIN_LIMIT {
             eprintln!(
                 "✗ audit transcript {} exceeds {STDIN_LIMIT}-byte cap; refusing to load",
@@ -2011,6 +2012,7 @@ fn cmd_audit(args: AuditArgs) -> ExitCode {
 
     let audit_cp = AuditCheckpoint {
         run_id: cp.run_id.clone(),
+        target: cp.target.clone(),
         max_fixes_per_runner: cp.max_fixes_per_runner,
         large_file_line_threshold: cp.large_file_line_threshold,
         large_file_max_fixes: cp.large_file_max_fixes,
@@ -2019,7 +2021,13 @@ fn cmd_audit(args: AuditArgs) -> ExitCode {
     };
     let mut report = advisor::audit::audit_transcript(&transcript, &audit_cp);
 
-    // Baseline filter (in-batch findings only).
+    // Out-of-batch findings stay reported as scope drift, but one rule applies to
+    // every parsed finding: baseline, suppressions, `--fail-on`, SARIF and
+    // pr-comment all see in-batch + out-of-batch. Path spelling or an edited
+    // checkpoint batch list must not hide a finding.
+    let mut drift = report.findings_out_of_batch.clone();
+
+    // Baseline filter.
     if let Some(bp) = &args.baseline_path {
         let bpath = Path::new(bp);
         if !bpath.exists() {
@@ -2029,6 +2037,7 @@ fn cmd_audit(args: AuditArgs) -> ExitCode {
         let baseline = read_baseline(bpath);
         let (kept, _) = filter_against_baseline(&report.findings_in_batch, &baseline);
         report.findings_in_batch = kept;
+        drift = filter_against_baseline(&drift, &baseline).0;
     }
 
     // Always consult .advisor/suppressions.jsonl.
@@ -2039,6 +2048,7 @@ fn cmd_audit(args: AuditArgs) -> ExitCode {
                 let (kept, _dropped) =
                     advisor::suppressions::apply_suppressions(&report.findings_in_batch, &entries);
                 report.findings_in_batch = kept;
+                drift = advisor::suppressions::apply_suppressions(&drift, &entries).0;
             }
             Err(e) => {
                 eprintln!("✗ {e}");
@@ -2047,20 +2057,24 @@ fn cmd_audit(args: AuditArgs) -> ExitCode {
         }
     }
 
+    let gated: Vec<Finding> = report
+        .findings_in_batch
+        .iter()
+        .chain(&drift)
+        .cloned()
+        .collect();
+
     if let Some(sp) = &args.sarif {
-        if let Some(code) = write_sarif(Path::new(sp), &report.findings_in_batch, target) {
+        if let Some(code) = write_sarif(Path::new(sp), &gated, target) {
             return ExitCode::from(code);
         }
     }
 
-    let fail_rc = fail_on_exit(&args.fail_on, &report.findings_in_batch);
+    let fail_rc = fail_on_exit(&args.fail_on, &gated);
     let exit = |rc: Option<u8>| ExitCode::from(rc.unwrap_or(0));
 
     if args.format == "pr-comment" {
-        outln!(
-            "{}",
-            advisor::pr_comment::format_pr_comment(&report.findings_in_batch)
-        );
+        outln!("{}", advisor::pr_comment::format_pr_comment(&gated));
         return exit(fail_rc);
     }
 
@@ -2085,6 +2099,78 @@ fn cmd_audit(args: AuditArgs) -> ExitCode {
     // Pretty (color disabled in the Rust port — colorize_markdown is a no-op here).
     outln!("{}", advisor::audit::format_audit_report(&report));
     exit(fail_rc)
+}
+
+#[cfg(test)]
+mod audit_gate_tests {
+    use super::*;
+
+    /// Audit a one-HIGH-finding transcript against a checkpoint batching `src/a.rs`.
+    /// Returns the exit code and the SARIF text (empty unless `sarif`).
+    fn run_audit(
+        finding_path: &str,
+        fail_on: &str,
+        baselined: bool,
+        sarif: bool,
+    ) -> (ExitCode, String) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".advisor")).unwrap();
+        let cp = r#"{"run_id":"r1","created_at":"2026-06-04T00:00:00+00:00","target":"/abs/repo","team_name":"review","file_types":"*.rs","min_priority":3,"max_runners":5,"advisor_model":"opus","runner_model":"sonnet","tasks":[{"file_path":"src/a.rs","priority":5}],"batches":[{"batch_id":1,"tasks":[{"file_path":"src/a.rs","priority":5}]}],"schema_version":"1.0"}"#;
+        std::fs::write(tmp.path().join(".advisor").join("run-r1.json"), cp).unwrap();
+        let text = format!(
+            "### Finding 1\n- **File**: `{finding_path}`\n- **Severity**: HIGH\n- **Description**: d\n- **Evidence**: e\n- **Fix**: f\n"
+        );
+        let transcript = tmp.path().join("t.md");
+        std::fs::write(&transcript, &text).unwrap();
+        let baseline = tmp.path().join("baseline.jsonl");
+        if baselined {
+            let found = advisor::parse_findings_from_text(&text, None);
+            write_baseline(&baseline, &findings_to_entries(&found)).unwrap();
+        }
+        let sarif_path = tmp.path().join("out.sarif");
+        let rc = cmd_audit(AuditArgs {
+            run_id: "r1".into(),
+            target: tmp.path().to_string_lossy().into_owned(),
+            transcript: transcript.to_string_lossy().into_owned(),
+            json: false,
+            sarif: sarif.then(|| sarif_path.to_string_lossy().into_owned()),
+            fail_on: fail_on.into(),
+            format: "pretty".into(),
+            baseline_path: baselined.then(|| baseline.to_string_lossy().into_owned()),
+        });
+        (rc, std::fs::read_to_string(&sarif_path).unwrap_or_default())
+    }
+
+    #[test]
+    fn fail_on_gates_findings_whatever_their_path_spelling() {
+        // Absolute under the checkpoint target, absolute elsewhere (out of batch), relative.
+        for p in [
+            "/abs/repo/src/a.rs:1",
+            "/elsewhere/src/a.rs:1",
+            "src/a.rs:1",
+        ] {
+            assert_eq!(
+                run_audit(p, "high", false, false).0,
+                ExitCode::from(4),
+                "{p}"
+            );
+        }
+        assert_eq!(
+            run_audit("/elsewhere/src/a.rs:1", "critical", false, false).0,
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn out_of_batch_findings_get_baseline_sarif_and_gate_like_in_batch() {
+        let (rc, sarif) = run_audit("src/other.rs:1", "high", false, true);
+        assert_eq!(rc, ExitCode::from(4));
+        assert!(sarif.contains("src/other.rs"), "{sarif}");
+
+        let (rc, sarif) = run_audit("src/other.rs:1", "high", true, true);
+        assert_eq!(rc, ExitCode::SUCCESS);
+        assert!(sarif.contains("\"results\": []"), "{sarif}");
+    }
 }
 
 // ── changelog ────────────────────────────────────────────────────────────────
