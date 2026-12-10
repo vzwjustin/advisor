@@ -633,7 +633,7 @@ fn main() -> ExitCode {
             skill_path,
             json,
             quiet,
-        } => cmd_uninstall(path, skill_path, json, quiet),
+        } => cmd_uninstall(path, skill_path, None, json, quiet),
         Command::Status {
             path,
             skill_path,
@@ -2388,6 +2388,141 @@ fn upgrade_command(tag: Option<&str>) -> Option<Vec<String>> {
     Some(cmd)
 }
 
+/// Remote changelog sections newer than `current` and, when GitHub's `latest`
+/// release is known, no newer than it. `main` can carry notes for a version that
+/// is not released yet; those must not trigger an upgrade to the old release.
+fn update_sections(
+    remote_changelog: Option<&str>,
+    current: &str,
+    latest: Option<&str>,
+) -> Vec<(String, String, String)> {
+    let mut sections = remote_changelog
+        .map(|text| advisor::install::parse_changelog_sections(text, Some(current)))
+        .unwrap_or_default();
+    if let Some(lat) = latest {
+        sections.retain(|(v, _, _)| !advisor::install::is_semver_newer(v, lat));
+    }
+    sections
+}
+
+/// Executable to re-run after `cargo install --force` replaced this binary. On
+/// Linux `current_exe()` of a replaced binary reads `<path> (deleted)`, which
+/// cannot be spawned; fall back to `advisor` on PATH when the real path is gone.
+fn post_upgrade_exe(exe: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    let Some(exe) = exe else {
+        return std::path::PathBuf::from("advisor");
+    };
+    if exe.exists() {
+        return exe;
+    }
+    exe.to_str()
+        .and_then(|s| s.strip_suffix(" (deleted)"))
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| std::path::PathBuf::from("advisor"))
+}
+
+/// Answer to a `[Y/n]` prompt: `Some(true)` for yes or an empty line,
+/// `Some(false)` for anything else, `None` at EOF (Ctrl-D) or on a read error,
+/// which must abort rather than count as the empty default of Yes.
+fn read_confirmation(reader: &mut impl std::io::BufRead) -> Option<bool> {
+    let mut input = String::new();
+    match reader.read_line(&mut input) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => {
+            let ans = input.trim().to_lowercase();
+            Some(ans.is_empty() || ans == "y" || ans == "yes")
+        }
+    }
+}
+
+/// Process exit code as a `u8`. Any failure maps to at least 1: a process killed
+/// by a signal has no code, and a code like 256 would truncate to 0.
+fn status_exit_code(status: &std::process::ExitStatus) -> u8 {
+    if status.success() {
+        0
+    } else {
+        (status.code().unwrap_or(1) as u8).max(1)
+    }
+}
+
+#[cfg(test)]
+mod update_helper_tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_treats_eof_as_abort_and_enter_as_yes() {
+        let ask = |s: &str| read_confirmation(&mut std::io::Cursor::new(s.as_bytes().to_vec()));
+        assert_eq!(ask(""), None);
+        assert_eq!(ask("\n"), Some(true));
+        assert_eq!(ask("y\n"), Some(true));
+        assert_eq!(ask("YES\n"), Some(true));
+        assert_eq!(ask("n\n"), Some(false));
+        assert_eq!(ask("maybe\n"), Some(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signalled_child_is_a_failure_exit_code() {
+        use std::os::unix::process::ExitStatusExt;
+        // wait(2) status: low 7 bits = terminating signal, no exit code.
+        let killed = std::process::ExitStatus::from_raw(9);
+        assert_eq!(killed.code(), None);
+        assert_eq!(status_exit_code(&killed), 1);
+        assert_eq!(status_exit_code(&std::process::ExitStatus::from_raw(0)), 0);
+        assert_eq!(
+            status_exit_code(&std::process::ExitStatus::from_raw(3 << 8)),
+            3
+        );
+    }
+
+    const REMOTE: &str = "## [Unreleased]\n\nwip\n\n## [0.9.0] - 2026-12-10\n\nnine\n\n## [0.8.7] - 2026-06-14\n\nseven\n\n## [0.8.6] - 2026-06-10\n\nsix\n";
+
+    fn versions(sections: &[(String, String, String)]) -> Vec<&str> {
+        sections.iter().map(|(v, _, _)| v.as_str()).collect()
+    }
+
+    #[test]
+    fn update_sections_ignore_notes_newer_than_the_latest_release() {
+        // 0.8.7 user, latest release 0.8.7, main already has 0.9.0 notes:
+        // nothing to offer.
+        assert!(update_sections(Some(REMOTE), "0.8.7", Some("0.8.7")).is_empty());
+        // Latest release 0.9.0: its notes are offered.
+        let s = update_sections(Some(REMOTE), "0.8.7", Some("0.9.0"));
+        assert_eq!(versions(&s), ["0.9.0"]);
+        // Older user, latest 0.8.7: 0.9.0 is cut, 0.8.7 stays.
+        let s = update_sections(Some(REMOTE), "0.8.5", Some("0.8.7"));
+        assert_eq!(versions(&s), ["0.8.7", "0.8.6"]);
+        // Latest unknown: unfiltered. No remote changelog: empty.
+        let s = update_sections(Some(REMOTE), "0.8.7", None);
+        assert_eq!(versions(&s), ["0.9.0"]);
+        assert!(update_sections(None, "0.8.7", Some("0.9.0")).is_empty());
+    }
+
+    #[test]
+    fn post_upgrade_exe_strips_a_deleted_suffix_and_falls_back_to_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("advisor");
+        std::fs::write(&exe, "").unwrap();
+
+        // Existing path is used as is.
+        assert_eq!(post_upgrade_exe(Some(exe.clone())), exe);
+        // Linux replaced-binary form: strip the suffix.
+        let deleted = std::path::PathBuf::from(format!("{} (deleted)", exe.display()));
+        assert_eq!(post_upgrade_exe(Some(deleted)), exe);
+        // Nothing usable: `advisor` on PATH.
+        let gone = std::path::PathBuf::from(format!(
+            "{} (deleted)",
+            tmp.path().join("missing").display()
+        ));
+        assert_eq!(
+            post_upgrade_exe(Some(gone)),
+            std::path::PathBuf::from("advisor")
+        );
+        assert_eq!(post_upgrade_exe(None), std::path::PathBuf::from("advisor"));
+    }
+}
+
 fn cmd_update(yes: bool, quiet: bool, json: bool) -> ExitCode {
     let current = advisor::resolve_version();
 
@@ -2407,11 +2542,7 @@ fn cmd_update(yes: bool, quiet: bool, json: bool) -> ExitCode {
         5,
     );
 
-    let new_sections = if let Some(ref text) = remote_changelog {
-        advisor::install::parse_changelog_sections(text, Some(current))
-    } else {
-        Vec::new()
-    };
+    let new_sections = update_sections(remote_changelog.as_deref(), current, latest.as_deref());
 
     let mut nothing_to_upgrade = false;
     if latest.is_none() && remote_changelog.is_none() {
@@ -2545,16 +2676,17 @@ fn cmd_update(yes: bool, quiet: bool, json: bool) -> ExitCode {
     }
     if !yes {
         print!("\n  Proceed with `{label}`? [Y/n] ");
-        let mut input = String::new();
         let _ = std::io::stdout().flush();
-        if std::io::stdin().read_line(&mut input).is_err() {
-            outln!("\n  aborted");
-            return ExitCode::from(130);
-        }
-        let ans = input.trim().to_lowercase();
-        if !ans.is_empty() && ans != "y" && ans != "yes" {
-            outln!("  aborted");
-            return ExitCode::SUCCESS;
+        match read_confirmation(&mut std::io::stdin().lock()) {
+            None => {
+                outln!("\n  aborted");
+                return ExitCode::from(130);
+            }
+            Some(false) => {
+                outln!("  aborted");
+                return ExitCode::SUCCESS;
+            }
+            Some(true) => {}
         }
     }
 
@@ -2594,9 +2726,8 @@ fn cmd_update(yes: bool, quiet: bool, json: bool) -> ExitCode {
         }
     }
 
-    let mut install_cmd = std::process::Command::new(
-        std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("advisor")),
-    );
+    let mut install_cmd =
+        std::process::Command::new(post_upgrade_exe(std::env::current_exe().ok()));
     install_cmd.arg("install");
     if quiet {
         install_cmd.arg("--quiet");
@@ -2615,7 +2746,7 @@ fn cmd_update(yes: bool, quiet: bool, json: bool) -> ExitCode {
                     ))
                 );
             }
-            ExitCode::from(output.status.code().unwrap_or(0) as u8)
+            ExitCode::from(status_exit_code(&output.status))
         }
         Err(e) => {
             eprintln!(
@@ -2779,6 +2910,13 @@ fn print_status(
                 "path": u.path.display().to_string(),
             });
         }
+        if let Some(c) = &s.codex_skill {
+            payload["codex_skill"] = serde_json::json!({
+                "present": c.present,
+                "current": c.current,
+                "path": c.path.display().to_string(),
+            });
+        }
         let expected: serde_json::Map<String, serde_json::Value> = s
             .harness_types
             .expected
@@ -2809,6 +2947,9 @@ fn print_status(
         );
         if let Some(u) = &s.update_skill {
             outln_continue!("{}", format_component("update-skill", u.present, u.current));
+        }
+        if let Some(c) = &s.codex_skill {
+            outln_continue!("{}", format_component("codex-skill", c.present, c.current));
         }
         if s.opt_out {
             outln_continue!("  (ADVISOR_NO_NUDGE is set)");
@@ -2912,6 +3053,9 @@ fn cmd_install(
         if let Some(ref r) = update_result {
             payload["update_skill"] = to_json(r);
         }
+        if let Some(ref r) = codex_result {
+            payload["codex_skill"] = to_json(r);
+        }
         outln!(
             "{}",
             ensure_ascii(&serde_json::to_string_pretty(&payload).unwrap_or_default())
@@ -2944,6 +3088,7 @@ fn cmd_install(
 fn cmd_uninstall(
     path: Option<String>,
     skill_path: Option<String>,
+    codex_skill_path: Option<&std::path::Path>,
     json: bool,
     quiet: bool,
 ) -> ExitCode {
@@ -2954,7 +3099,12 @@ fn cmd_uninstall(
     let nudge_result = uninstall_nudge(nudge_path);
     let skill_result = uninstall_skill(sp);
     let update_result = uninstall_update_skill(Some(&up));
-    let failed = nudge_result.is_err() || skill_result.is_err() || update_result.is_err();
+    // `None` is the default Codex skill path, the one `install` writes.
+    let codex_result = advisor::install::uninstall_codex_skill(codex_skill_path);
+    let failed = nudge_result.is_err()
+        || skill_result.is_err()
+        || update_result.is_err()
+        || codex_result.is_err();
 
     if json {
         let to_json = |res: &Result<advisor::install::InstallResult, std::io::Error>| match res {
@@ -2969,6 +3119,7 @@ fn cmd_uninstall(
             "nudge": to_json(&nudge_result),
             "skill": to_json(&skill_result),
             "update_skill": to_json(&update_result),
+            "codex_skill": to_json(&codex_result),
         });
         outln!(
             "{}",
@@ -2993,10 +3144,36 @@ fn cmd_uninstall(
     emit("nudge (CLAUDE.md)", &nudge_result);
     emit("skill (SKILL.md)", &skill_result);
     emit("update-skill", &update_result);
+    emit("codex-skill", &codex_result);
     if failed {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod uninstall_codex_tests {
+    use super::*;
+
+    #[test]
+    fn uninstall_removes_the_codex_skill() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let s = |p: &str| Some(tmp.path().join(p).to_string_lossy().to_string());
+        let codex = tmp.path().join(".agents/skills/advisor/SKILL.md");
+        std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+        std::fs::write(&codex, "skill").unwrap();
+
+        let rc = cmd_uninstall(
+            s("CLAUDE.md"),
+            s("skills/advisor/SKILL.md"),
+            Some(&codex),
+            false,
+            true,
+        );
+
+        assert_eq!(rc, ExitCode::SUCCESS);
+        assert!(!codex.exists());
     }
 }
 
@@ -3414,6 +3591,46 @@ struct PromptArgs {
     context: Option<String>,
 }
 
+/// `--context` text for `prompt STEP`. `verify` reads its findings from stdin
+/// and does not use the context, so `--context -` must not drain stdin first.
+fn prompt_context(step: &str, raw: Option<&str>) -> String {
+    if step == "verify" && raw == Some("-") {
+        return String::new();
+    }
+    advisor::config::resolve_cli_context(raw)
+}
+
+/// Findings for `prompt verify`: the piped text, or a placeholder when stdin was
+/// a terminal or empty.
+fn verify_findings(piped: String) -> String {
+    if piped.trim().is_empty() {
+        "<paste findings here>".to_string()
+    } else {
+        piped
+    }
+}
+
+#[cfg(test)]
+mod prompt_stdin_tests {
+    use super::*;
+
+    #[test]
+    fn verify_does_not_take_stdin_for_the_context() {
+        // Would block reading the test process's stdin if it were resolved.
+        assert_eq!(prompt_context("verify", Some("-")), "");
+        assert_eq!(prompt_context("verify", Some("text")), "text");
+        assert_eq!(prompt_context("advisor", Some("text")), "text");
+        assert_eq!(prompt_context("advisor", None), "");
+    }
+
+    #[test]
+    fn verify_findings_fall_back_to_the_placeholder_only_when_empty() {
+        assert_eq!(verify_findings(String::new()), "<paste findings here>");
+        assert_eq!(verify_findings(" \n".into()), "<paste findings here>");
+        assert_eq!(verify_findings("F1: bug\n".into()), "F1: bug\n");
+    }
+}
+
 fn cmd_prompt(args: PromptArgs) -> ExitCode {
     let target = PathBuf::from(&args.target);
     let mut inp = TeamConfigInput::new(&args.target);
@@ -3428,7 +3645,7 @@ fn cmd_prompt(args: PromptArgs) -> ExitCode {
         inp.preset = Some(p.to_string());
     }
     inp.file_types = args.file_types.clone();
-    inp.context = advisor::config::resolve_cli_context(args.context.as_deref());
+    inp.context = prompt_context(&args.step, args.context.as_deref());
     let cfg = default_team_config(inp);
 
     let text = match args.step.as_str() {
@@ -3448,8 +3665,10 @@ fn cmd_prompt(args: PromptArgs) -> ExitCode {
         "verify" => {
             let file_count = args.file_count.unwrap_or(args.max_runners) as i64;
             let runner_count = args.max_runners as i64;
+            // Blocking read: a slow producer must not look like an empty pipe.
+            // A terminal still gets the placeholder without waiting for typing.
             let findings_text =
-                advisor::config::read_stdin_if_available("<paste findings here>", STDIN_LIMIT);
+                verify_findings(advisor::config::read_stdin_blocking("", STDIN_LIMIT));
             build_verify_dispatch_prompt(&findings_text, file_count, runner_count)
         }
         other => {
@@ -3493,46 +3712,6 @@ struct CodexPlanCsvArgs {
     branch: Option<String>,
 }
 
-fn collect_files_by_glob_patterns(root: &Path, patterns: &[String]) -> Vec<String> {
-    let mut result = Vec::new();
-    let Ok(canon) = root.canonicalize() else {
-        return result;
-    };
-    let exts: Vec<&str> = patterns
-        .iter()
-        .filter_map(|p| {
-            // "*.py" → ".py", "*.rs" → ".rs"
-            p.strip_prefix('*').map(|s| s.trim_start_matches('.'))
-        })
-        .collect();
-    fn walk(dir: &Path, exts: &[&str], out: &mut Vec<String>) {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut entries: Vec<_> = rd.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let path = entry.path();
-            if path.is_dir() {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if !name.starts_with('.') {
-                    walk(&path, exts, out);
-                }
-            } else if exts.is_empty() {
-                out.push(path.display().to_string());
-            } else {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if exts.iter().any(|e| name.ends_with(&format!(".{e}"))) {
-                    out.push(path.display().to_string());
-                }
-            }
-        }
-    }
-    walk(&canon, &exts, &mut result);
-    result.dedup();
-    result
-}
-
 fn cmd_codex_plan_csv(args: CodexPlanCsvArgs) -> ExitCode {
     let target = PathBuf::from(&args.target);
     let ignore_patterns = load_advisorignore(&args.target);
@@ -3549,14 +3728,17 @@ fn cmd_codex_plan_csv(args: CodexPlanCsvArgs) -> ExitCode {
         args.staged,
         args.branch.as_deref(),
     ) {
-        Ok(Some(p)) => p,
-        Ok(None) | Err(_) => {
-            let file_types: Vec<String> = args
-                .file_types
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .collect();
-            collect_files_by_glob_patterns(&target, &file_types)
+        Ok(Some(files)) => filter_git_scope(&target, files, &args.file_types),
+        Ok(None) => match discover(&target, &args.file_types) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("✗ {e}");
+                return ExitCode::from(2);
+            }
+        },
+        Err(e) => {
+            eprintln!("✗ {e}");
+            return ExitCode::from(2);
         }
     };
 
@@ -3671,6 +3853,89 @@ fn cmd_codex_plan_csv(args: CodexPlanCsvArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[cfg(test)]
+mod codex_plan_csv_tests {
+    use super::*;
+
+    fn csv_args(target: &Path, out: &Path, file_types: &str) -> CodexPlanCsvArgs {
+        CodexPlanCsvArgs {
+            target: target.display().to_string(),
+            file_types: file_types.to_string(),
+            min_priority: 1,
+            batch_size: 5,
+            preset: None,
+            out: Some(out.display().to_string()),
+            quiet: true,
+            since: None,
+            staged: false,
+            branch: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_dirs_are_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proj");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(outside.join("secret.rs"), "fn secret() {}\n").unwrap();
+        std::os::unix::fs::symlink(".", root.join("loop_a")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("ext")).unwrap();
+
+        let out = tmp.path().join("plan.csv");
+        let rc = cmd_codex_plan_csv(csv_args(&root, &out, "*.rs"));
+        assert_eq!(rc, ExitCode::SUCCESS);
+        let csv = std::fs::read_to_string(&out).unwrap();
+        assert!(csv.contains("src/a.rs"), "{csv}");
+        assert!(!csv.contains("loop_a"), "followed a looping symlink: {csv}");
+        assert!(
+            !csv.contains("secret.rs"),
+            "followed an outside symlink: {csv}"
+        );
+    }
+
+    #[test]
+    fn file_types_without_a_leading_star_still_filter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(root.join("notes.txt"), "notes\n").unwrap();
+
+        let out = tmp.path().join("plan.csv");
+        let rc = cmd_codex_plan_csv(csv_args(&root, &out, "a.rs"));
+        assert_eq!(rc, ExitCode::SUCCESS);
+        let csv = std::fs::read_to_string(&out).unwrap();
+        assert!(csv.contains("a.rs"), "{csv}");
+        assert!(!csv.contains("notes.txt"), "pattern was dropped: {csv}");
+    }
+
+    #[test]
+    fn unsafe_file_types_and_bad_git_scope_exit_2_without_a_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        let out = tmp.path().join("plan.csv");
+
+        let rc = cmd_codex_plan_csv(csv_args(&root, &out, "../*.rs"));
+        assert_eq!(rc, ExitCode::from(2));
+
+        // A bad ref used to fall back silently to a full-repo scan.
+        let mut a = csv_args(&root, &out, "*.rs");
+        a.since = Some("-x".to_string());
+        assert_eq!(cmd_codex_plan_csv(a), ExitCode::from(2));
+        let mut a = csv_args(&root, &out, "*.rs");
+        a.since = Some("HEAD".to_string());
+        a.staged = true;
+        assert_eq!(cmd_codex_plan_csv(a), ExitCode::from(2));
+        assert!(!out.exists(), "a CSV was written");
+    }
+}
+
 /// Wrap each field in double-quotes; escape interior `"` as `""`.
 /// Mirrors Python's `csv.QUOTE_ALL` with `\r\n` row terminators.
 fn csv_quote_row(fields: &[&str]) -> String {
@@ -3743,6 +4008,7 @@ mod tests {
         let rc = cmd_uninstall(
             Some(not_dir.join("CLAUDE.md").to_string_lossy().to_string()),
             Some(not_dir.join("SKILL.md").to_string_lossy().to_string()),
+            Some(&tmp.path().join("codex").join("SKILL.md")),
             true,
             true,
         );
