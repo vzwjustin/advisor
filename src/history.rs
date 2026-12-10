@@ -882,7 +882,10 @@ mod tests {
                 "{block:?}"
             );
         }
-        assert_eq!(sanitize_terminal("a\tb\nc\rd\u{9b}e"), "a\tb\ncde");
+        // \u{80} is a C1 control that is not a sequence introducer: dropped alone.
+        assert_eq!(sanitize_terminal("a\tb\nc\rd\u{80}e"), "a\tb\ncde");
+        // \u{9b} introduces an 8-bit CSI, so strip_ansi removes `\u{9b}e` whole.
+        assert_eq!(sanitize_terminal("a\tb\nc\rd\u{9b}e"), "a\tb\ncd");
     }
 
     #[test]

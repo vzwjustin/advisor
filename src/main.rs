@@ -4011,8 +4011,14 @@ fn cmd_prompt(args: PromptArgs) -> ExitCode {
             let runner_count = args.max_runners as i64;
             // Blocking read: a slow producer must not look like an empty pipe.
             // A terminal still gets the placeholder without waiting for typing.
-            let findings_text =
-                verify_findings(advisor::config::read_stdin_blocking("", STDIN_LIMIT));
+            let piped = match advisor::config::read_stdin_blocking("", STDIN_LIMIT) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("✗ {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let findings_text = verify_findings(piped);
             build_verify_dispatch_prompt(&findings_text, file_count, runner_count)
         }
         other => {
