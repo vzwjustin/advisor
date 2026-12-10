@@ -2690,14 +2690,12 @@ fn cmd_install(
     let update_result = if skip_skill {
         None
     } else {
-        let up = advisor::install::update_skill_path_for(sp);
-        Some(install_update_skill(Some(&up)))
+        // No explicit skill path: pass None so the default path gets the $HOME guard.
+        let up = sp.map(|p| advisor::install::update_skill_path_for(Some(p)));
+        Some(install_update_skill(up.as_deref()))
     };
     let codex_result = if !skip_skill && codex_cli_available() {
-        let codex_sp = advisor::install::default_codex_skills_root()
-            .join("advisor")
-            .join("SKILL.md");
-        Some(advisor::install::install_skill(Some(&codex_sp)))
+        Some(advisor::install::install_codex_skill(None))
     } else {
         None
     };

@@ -215,26 +215,179 @@ fn read_text_capped(path: &Path, max_bytes: usize) -> Result<String, std::io::Er
     Ok(s.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
-fn atomic_write(target: &Path, text: &str) -> Result<(), std::io::Error> {
-    // Refuse to follow a symlink at the final path component.
+/// Mode for every file the installer writes (CLAUDE.md, SKILL.md files, the
+/// update-check cache). Set with fchmod, so the umask does not change it.
+const INSTALLED_FILE_MODE: u32 = 0o644;
+
+/// Error unless no existing component of `dir` (or above it) is a symlink.
+/// Used on paths [`contain_in_home`] already resolved, so a symlink found here
+/// was swapped in between the resolve and the write.
+fn reject_symlinked_parents(dir: &Path) -> Result<(), std::io::Error> {
+    for ancestor in dir.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if ancestor.is_symlink() {
+            return Err(std::io::Error::other(format!(
+                "refusing to write through symlinked parent component: {}",
+                ancestor.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Write `text` to `target` atomically: same-directory temp file, fsync, then
+/// rename.
+///
+/// - Refuses a symlink at `target`. With `reject_symlinked_parents`, also
+///   refuses a symlink anywhere in the parent chain.
+/// - Creates the temp file with `O_CREAT | O_EXCL` (and `O_NOFOLLOW` on Unix),
+///   so a file or symlink planted at the temp name makes the write fail
+///   instead of redirecting it.
+/// - Creates the temp file with [`INSTALLED_FILE_MODE`], then fchmods it to
+///   exactly that mode before the rename. If the filesystem refuses chmod, the
+///   file keeps `0644 & !umask`.
+/// - Removes the temp file if any step before the rename fails.
+fn atomic_write(
+    target: &Path,
+    text: &str,
+    reject_symlinked_parent_dirs: bool,
+) -> Result<(), std::io::Error> {
+    use std::io::Write;
+
     if target.is_symlink() {
         return Err(std::io::Error::other(format!(
             "refusing to write through symlink: {}",
             target.display()
         )));
     }
-    let dir = target.parent().unwrap_or(Path::new("."));
+    let dir = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if reject_symlinked_parent_dirs {
+        reject_symlinked_parents(dir)?;
+    }
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let tmp = dir.join(format!(
-        ".advisor_tmp_{}_{}.tmp",
+        ".{name}.{}.{}.tmp",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    std::fs::write(&tmp, text.as_bytes())?;
-    std::fs::rename(&tmp, target)?;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Create with the final mode, so a refused fchmod below still leaves
+        // `0644 & !umask`, never an owner-only file.
+        opts.custom_flags(libc::O_NOFOLLOW)
+            .mode(INSTALLED_FILE_MODE);
+    }
+    let mut fh = opts.open(&tmp)?;
+
+    let written = (|| {
+        fh.write_all(text.as_bytes())?;
+        fh.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Exact mode regardless of umask. Best effort: FAT and some
+            // container mounts refuse chmod; the create mode above applies then.
+            let _ = fh.set_permissions(std::fs::Permissions::from_mode(INSTALLED_FILE_MODE));
+        }
+        drop(fh);
+        std::fs::rename(&tmp, target)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    // Best effort: fsync the directory so the rename survives a power loss.
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
     Ok(())
+}
+
+/// Resolve `path` through every existing symlink. Components that do not
+/// exist yet are appended as-is.
+fn resolve_lenient(path: &Path) -> Result<PathBuf, std::io::Error> {
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        match std::fs::canonicalize(&cur) {
+            Ok(mut resolved) => {
+                for comp in missing.iter().rev() {
+                    resolved.push(comp);
+                }
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cur.file_name() else {
+                    return Err(e);
+                };
+                missing.push(name.to_os_string());
+                if !cur.pop() || cur.as_os_str().is_empty() {
+                    cur = PathBuf::from(".");
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Guard for writes to a default install path (one the user did not pass
+/// explicitly). Refuses a symlink at `target`, resolves symlinked parent dirs,
+/// and refuses the write if the resolved path is outside `home`. A dotfiles
+/// manager that links `~/.claude` to `~/dotfiles/claude` still passes, because
+/// the resolved path stays under `home`. Returns the resolved path, which is
+/// the one to write.
+fn contain_in(target: &Path, home: &Path, what: &str) -> Result<PathBuf, std::io::Error> {
+    if target.is_symlink() {
+        return Err(std::io::Error::other(format!(
+            "refusing to install {what} through symlink: {}",
+            target.display()
+        )));
+    }
+    let resolved = resolve_lenient(target)?;
+    let home = resolve_lenient(home)?;
+    if !resolved.starts_with(&home) {
+        return Err(std::io::Error::other(format!(
+            "refusing to install {what} outside $HOME: {}",
+            resolved.display()
+        )));
+    }
+    Ok(resolved)
+}
+
+fn contain_in_home(target: &Path, what: &str) -> Result<PathBuf, std::io::Error> {
+    contain_in(target, &dirs_home(), what)
+}
+
+/// Resolve the write target. An explicit path is used as given (tests and
+/// power users target arbitrary files). A default path goes through
+/// [`contain_in_home`]. The bool is whether to reject symlinked parent dirs at
+/// write time.
+fn install_target(
+    explicit: Option<&Path>,
+    default: fn() -> PathBuf,
+    what: &str,
+) -> Result<(PathBuf, bool), std::io::Error> {
+    match explicit {
+        Some(p) => Ok((p.to_path_buf(), false)),
+        None => Ok((contain_in_home(&default(), what)?, true)),
+    }
 }
 
 // ── nudge helpers ─────────────────────────────────────────────────────────
@@ -379,19 +532,7 @@ fn dirs_home() -> PathBuf {
 // ── install / uninstall ───────────────────────────────────────────────────
 
 pub fn install(path: Option<&Path>, body: &str) -> Result<InstallResult, std::io::Error> {
-    let target = match path {
-        Some(p) => p.to_path_buf(),
-        None => {
-            let t = default_claude_md();
-            if t.is_symlink() {
-                return Err(std::io::Error::other(format!(
-                    "refusing to install nudge through symlink: {}",
-                    t.display()
-                )));
-            }
-            t
-        }
-    };
+    let (target, strict) = install_target(path, default_claude_md, "nudge")?;
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -402,7 +543,7 @@ pub fn install(path: Option<&Path>, body: &str) -> Result<InstallResult, std::io
     };
     let (new_contents, action) = apply_nudge(&current, body);
     if action != InstallAction::Unchanged {
-        atomic_write(&target, &new_contents)?;
+        atomic_write(&target, &new_contents, strict)?;
     }
     Ok(InstallResult {
         path: target,
@@ -412,9 +553,7 @@ pub fn install(path: Option<&Path>, body: &str) -> Result<InstallResult, std::io
 }
 
 pub fn uninstall_nudge(path: Option<&Path>) -> Result<InstallResult, std::io::Error> {
-    let target = path
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(default_claude_md);
+    let (target, strict) = install_target(path, default_claude_md, "nudge")?;
     reject_parent_file(&target)?;
     let current = match read_text_capped(&target, CLAUDE_MD_MAX_BYTES) {
         Ok(s) => s,
@@ -429,7 +568,7 @@ pub fn uninstall_nudge(path: Option<&Path>) -> Result<InstallResult, std::io::Er
     };
     let (new_contents, action) = remove_nudge(&current);
     if action != InstallAction::Absent {
-        atomic_write(&target, &new_contents)?;
+        atomic_write(&target, &new_contents, strict)?;
     }
     Ok(InstallResult {
         path: target,
@@ -442,6 +581,7 @@ fn install_file(
     target: &Path,
     body: &str,
     component_name: &str,
+    strict: bool,
 ) -> Result<InstallResult, std::io::Error> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
@@ -464,14 +604,14 @@ fn install_file(
                 );
             }
         }
-        atomic_write(target, body)?;
+        atomic_write(target, body, strict)?;
         return Ok(InstallResult {
             path: target.to_path_buf(),
             action: InstallAction::Updated,
             error: None,
         });
     }
-    atomic_write(target, body)?;
+    atomic_write(target, body, strict)?;
     Ok(InstallResult {
         path: target.to_path_buf(),
         action: InstallAction::Installed,
@@ -480,17 +620,29 @@ fn install_file(
 }
 
 pub fn install_skill(path: Option<&Path>) -> Result<InstallResult, std::io::Error> {
-    let target = path
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(default_skill_path);
-    install_file(&target, &skill_md(), "SKILL.md")
+    let (target, strict) = install_target(path, default_skill_path, "skill")?;
+    install_file(&target, &skill_md(), "SKILL.md", strict)
 }
 
 pub fn install_update_skill(path: Option<&Path>) -> Result<InstallResult, std::io::Error> {
-    let target = path
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(default_update_skill_path);
-    install_file(&target, &skill_md_update(), "advisor-update SKILL.md")
+    let (target, strict) = install_target(path, default_update_skill_path, "update skill")?;
+    install_file(
+        &target,
+        &skill_md_update(),
+        "advisor-update SKILL.md",
+        strict,
+    )
+}
+
+pub fn default_codex_skill_path() -> PathBuf {
+    default_codex_skills_root()
+        .join(SKILL_DIR_NAME)
+        .join(SKILL_FILE_NAME)
+}
+
+pub fn install_codex_skill(path: Option<&Path>) -> Result<InstallResult, std::io::Error> {
+    let (target, strict) = install_target(path, default_codex_skill_path, "Codex skill")?;
+    install_file(&target, &skill_md(), "Codex SKILL.md", strict)
 }
 
 pub fn uninstall_skill(path: Option<&Path>) -> Result<InstallResult, std::io::Error> {
@@ -911,7 +1063,7 @@ pub fn check_for_update_cached(
                     "checked_at": now
                 });
                 if let Ok(text) = serde_json::to_string(&payload) {
-                    let _ = atomic_write(&path, &text);
+                    let _ = atomic_write(&path, &text, false);
                 }
             }
             fetched
@@ -946,6 +1098,116 @@ mod tests {
         let child = not_dir.join("CLAUDE.md");
         let err = reject_parent_file(&child).unwrap_err();
         assert!(err.to_string().contains("is not a directory"));
+    }
+
+    #[test]
+    fn contain_in_accepts_new_path_under_home() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let target = home.join(".claude").join("skills").join("SKILL.md");
+        let resolved = contain_in(&target, &home, "skill").unwrap();
+        assert!(resolved.starts_with(std::fs::canonicalize(&home).unwrap()));
+        assert!(resolved.ends_with(".claude/skills/SKILL.md"));
+    }
+
+    #[test]
+    fn contain_in_rejects_path_outside_home() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let elsewhere = tmp.path().join("elsewhere").join("CLAUDE.md");
+        let err = contain_in(&elsewhere, &home, "nudge").unwrap_err();
+        assert!(err.to_string().contains("outside $HOME"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn contain_in_follows_symlinked_dirs_and_checks_the_real_location() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join("dotfiles/claude")).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+
+        // Dotfiles manager: ~/.claude -> ~/dotfiles/claude stays under $HOME.
+        symlink(home.join("dotfiles/claude"), home.join(".claude")).unwrap();
+        let ok = contain_in(&home.join(".claude/CLAUDE.md"), &home, "nudge").unwrap();
+        assert!(
+            ok.ends_with("dotfiles/claude/CLAUDE.md"),
+            "{}",
+            ok.display()
+        );
+
+        // Hostile: ~/.agents -> a directory outside $HOME.
+        symlink(&outside, home.join(".agents")).unwrap();
+        let err = contain_in(&home.join(".agents/SKILL.md"), &home, "skill").unwrap_err();
+        assert!(err.to_string().contains("outside $HOME"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn contain_in_rejects_symlinked_leaf() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().to_path_buf();
+        let real = home.join("real.md");
+        std::fs::write(&real, "x").unwrap();
+        let link = home.join("CLAUDE.md");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = contain_in(&link, &home, "nudge").unwrap_err();
+        assert!(err.to_string().contains("through symlink"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_sets_0644_and_leaves_no_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let target = tmp.path().join("SKILL.md");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        atomic_write(&target, "new", false).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_refuses_symlinks() {
+        use std::os::unix::fs::symlink;
+        // Canonical root so the strict check only sees the links made here
+        // (macOS temp dirs sit under the /var -> /private/var symlink).
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let real_dir = root.join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+
+        // Leaf symlink: refused in both modes, and the link target is untouched.
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        let leaf = real_dir.join("CLAUDE.md");
+        symlink(&victim, &leaf).unwrap();
+        assert!(atomic_write(&leaf, "pwned", false).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+
+        // Symlinked parent: refused only in strict mode.
+        let linked_dir = root.join("linked");
+        symlink(&real_dir, &linked_dir).unwrap();
+        let via_link = linked_dir.join("SKILL.md");
+        let err = atomic_write(&via_link, "x", true).unwrap_err();
+        assert!(err.to_string().contains("symlinked parent"), "{err}");
+        atomic_write(&via_link, "x", false).unwrap();
+        atomic_write(&real_dir.join("OTHER.md"), "y", true).unwrap();
     }
 
     #[test]
