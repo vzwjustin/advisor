@@ -750,9 +750,16 @@ fn rank_files_inner(
     let matchers = compile_ignore_patterns(ignore_patterns);
     let target_base = target_base.map(normalize_base_for_ignore);
 
-    let mut kept: Vec<&String> = Vec::new();
+    // Skip-dir and test-path checks look at the path inside the scan root, not
+    // the absolute path: a repo that lives under `build/`, `target/` or `test/`
+    // must not have every file dropped because of where it is checked out.
+    let mut kept: Vec<(&String, String)> = Vec::new();
     for fp in file_paths {
-        if path_parts(fp).iter().any(|p| is_skip_dir(p)) {
+        let scan_path = target_base
+            .as_ref()
+            .and_then(|base| relative_to_base_for_ignore(fp, base))
+            .unwrap_or_else(|| fp.clone());
+        if path_parts(&scan_path).iter().any(|p| is_skip_dir(p)) {
             continue;
         }
         let suffix = path_suffix(fp);
@@ -772,7 +779,7 @@ fn rank_files_inner(
         {
             continue;
         }
-        kept.push(fp);
+        kept.push((fp, scan_path));
     }
     if kept.is_empty() {
         return Vec::new();
@@ -780,7 +787,7 @@ fn rank_files_inner(
 
     let use_extra = extra_keywords.is_some_and(|e| !e.is_empty());
     let mut ranked: Vec<RankedFile> = Vec::with_capacity(kept.len());
-    for fp in kept {
+    for (fp, scan_path) in kept {
         let content = match read_fn {
             Some(f) => f(fp).unwrap_or_default(),
             None => String::new(),
@@ -796,11 +803,11 @@ fn rank_files_inner(
         );
         let (mut priority, mut reasons) = score_file(fp, &content, &keyword_list);
 
-        if is_test_path(fp) {
+        if is_test_path(&scan_path) {
             priority = priority.min(1);
             reasons = vec!["test file".to_string()];
         }
-        if let Some(scores) = history_scores.filter(|_| !is_test_path(fp)) {
+        if let Some(scores) = history_scores.filter(|_| !is_test_path(&scan_path)) {
             let boost = history_boost(fp, scores);
             if boost > 0.0 {
                 let boosted = (priority + 1).min(5);
@@ -835,8 +842,10 @@ fn rank_files_inner(
     ranked
 }
 
+/// Discovery returns canonical absolute paths, so the base has to be canonical
+/// too: a relative `.` never matches as a path prefix.
 fn normalize_base_for_ignore(base: &Path) -> PathBuf {
-    base.to_path_buf()
+    base.canonicalize().unwrap_or_else(|_| base.to_path_buf())
 }
 
 fn relative_to_base_for_ignore(file_path: &str, base: &Path) -> Option<String> {
@@ -1514,5 +1523,51 @@ mod tests {
         let ranked_paths: Vec<String> = ranked.iter().map(|r| r.path.replace('\\', "/")).collect();
         assert!(ranked_paths.iter().any(|p| p.ends_with("src/public.py")));
         assert!(!ranked_paths.iter().any(|p| p.ends_with("src/secret.py")));
+    }
+}
+
+#[cfg(test)]
+mod scan_root_tests {
+    use super::*;
+
+    fn paths(r: &[RankedFile]) -> Vec<&str> {
+        r.iter().map(|f| f.path.as_str()).collect()
+    }
+
+    #[test]
+    fn repo_checked_out_under_skip_or_test_dirs_is_still_ranked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp
+            .path()
+            .join("build")
+            .join("test")
+            .join("vendor")
+            .join("proj");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        let canon = root.canonicalize().unwrap();
+        let files: Vec<String> = ["src/auth.py", "tests/test_a.py", "node_modules/x.py"]
+            .iter()
+            .map(|f| canon.join(f).to_string_lossy().into_owned())
+            .collect();
+        let ranked = rank_files_with_base(&files, None, &[], None, None, None, 90, &root);
+        let got = paths(&ranked);
+        assert!(got.iter().any(|p| p.ends_with("src/auth.py")), "{got:?}");
+        // test file is kept but demoted; skip dirs inside the repo still drop files.
+        assert!(
+            got.iter().any(|p| p.ends_with("tests/test_a.py")),
+            "{got:?}"
+        );
+        assert!(!got.iter().any(|p| p.contains("node_modules")), "{got:?}");
+        let src = ranked
+            .iter()
+            .find(|f| f.path.ends_with("src/auth.py"))
+            .unwrap();
+        let test = ranked
+            .iter()
+            .find(|f| f.path.ends_with("test_a.py"))
+            .unwrap();
+        assert!(src.priority > test.priority || test.priority == 1);
     }
 }

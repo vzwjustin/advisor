@@ -104,19 +104,12 @@ pub fn append_entries(target: &Path, entries: &[HistoryEntry]) -> std::io::Resul
     if entries.is_empty() {
         return Ok(path);
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let payload: String = entries
         .iter()
         .map(|e| format!("{}\n", e.to_json_line()))
         .collect();
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .read(true) // Windows LockFileEx needs read or write access on the handle
-        .open(&path)?;
+    let mut f = crate::fs::open_append_nofollow(&path)?;
     crate::fs::lock_exclusive(&f)?;
     let write_result = f.write_all(payload.as_bytes());
     let _ = crate::fs::unlock(&f);
