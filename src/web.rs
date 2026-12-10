@@ -2,14 +2,12 @@
 
 use serde_json::json;
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Response, Server};
 
 use crate::cost::estimate_cost;
 use crate::focus::{FocusTask, create_focus_tasks};
-use crate::fs::CONTENT_SCAN_LIMIT;
 use crate::history::{HISTORY_SCHEMA_VERSION, HistoryEntry, history_path, load_recent};
 use crate::live::{LIVE_SCHEMA_VERSION, latest_seq, live_events_path, load_recent_events};
 use crate::rank::{load_advisorignore, rank_files_with_base};
@@ -253,12 +251,7 @@ fn rank_target(
     let min_priority = min_priority.clamp(1, 5);
     let paths = discover(&state.target, file_types)?;
 
-    let read_fn = |p: &str| -> Option<String> {
-        let mut f = std::fs::File::open(p).ok()?;
-        let mut buf = vec![0; CONTENT_SCAN_LIMIT];
-        let n = f.read(&mut buf).unwrap_or(0);
-        Some(String::from_utf8_lossy(&buf[..n]).into_owned())
-    };
+    let read_fn = |p: &str| crate::rank::read_scan_content(p);
 
     let ignore_patterns = load_advisorignore(&state.target.to_string_lossy());
     let ranked = rank_files_with_base(

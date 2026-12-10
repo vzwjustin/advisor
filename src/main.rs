@@ -1386,16 +1386,10 @@ fn cmd_plan(args: PlanArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Read the first `CONTENT_SCAN_LIMIT` characters of a file for keyword scanning.
+/// Read a file's head and tail for keyword scanning (never the whole file).
 /// Mirrors `advisor._fs.read_head` (best-effort; errors → empty).
 fn read_head(path: &str) -> Option<String> {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let s = String::from_utf8_lossy(&bytes);
-            Some(s.chars().take(rank::CONTENT_SCAN_LIMIT).collect())
-        }
-        Err(_) => Some(String::new()),
-    }
+    rank::read_scan_content(path)
 }
 
 /// Recursively discover files under `target` whose filename matches any

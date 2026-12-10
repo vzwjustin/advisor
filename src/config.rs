@@ -62,7 +62,8 @@ pub fn normalize_model_id(name: &str) -> (String, Option<String>) {
             )),
         );
     }
-    if trimmed.contains("claude-") && trimmed.contains('.') {
+    // Only bare ids: Bedrock/Vertex ids (`us.anthropic.claude-…`) keep their dots.
+    if trimmed.starts_with("claude-") && trimmed.contains('.') {
         let fixed = trimmed.replace('.', "-");
         return (
             fixed.clone(),
@@ -234,17 +235,25 @@ pub fn read_stdin_if_available(default: &str, cap: usize) -> String {
 /// Read all of piped stdin, waiting for the writer to finish. Used for an
 /// explicit `--context -`, where the caller asked for stdin: a slow producer
 /// must not be mistaken for an empty pipe. A terminal still returns `default`
-/// instead of waiting for the user to type.
-pub fn read_stdin_blocking(default: &str, cap: usize) -> String {
+/// instead of waiting for the user to type. Input over `cap` bytes or a read
+/// error is an `Err`, never a silent truncation.
+pub fn read_stdin_blocking(default: &str, cap: usize) -> Result<String, String> {
     if std::io::stdin().is_terminal() {
-        return default.to_string();
+        return Ok(default.to_string());
     }
+    read_capped(std::io::stdin(), cap)
+}
+
+fn read_capped(reader: impl std::io::Read, cap: usize) -> Result<String, String> {
     let mut buf = Vec::new();
-    let _ = std::io::Read::read_to_end(
-        &mut std::io::stdin().take(cap.try_into().unwrap_or(u64::MAX)),
-        &mut buf,
-    );
-    String::from_utf8_lossy(&buf).into_owned()
+    reader
+        .take(u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("could not read stdin: {e}"))?;
+    if buf.len() > cap {
+        return Err(format!("stdin input exceeds the {cap}-byte limit"));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 #[cfg(unix)]
@@ -272,7 +281,10 @@ fn stdin_has_data() -> bool {
 pub fn resolve_cli_context(raw: Option<&str>) -> String {
     match raw {
         None | Some("") => String::new(),
-        Some("-") => read_stdin_blocking("", STDIN_READ_LIMIT),
+        Some("-") => read_stdin_blocking("", STDIN_READ_LIMIT).unwrap_or_else(|e| {
+            eprintln!("✗ --context -: {e}");
+            std::process::exit(2);
+        }),
         Some(s) => s.to_string(),
     }
 }
@@ -541,6 +553,32 @@ mod tests {
     }
 
     #[test]
+    fn normalize_model_id_leaves_provider_prefixed_ids_alone() {
+        for id in [
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "anthropic.claude-3-5-sonnet-20241022-v2:0",
+        ] {
+            assert_eq!(normalize_model_id(id), (id.to_string(), None));
+        }
+    }
+
+    #[test]
+    fn read_capped_refuses_over_cap_and_read_errors() {
+        assert_eq!(read_capped(&b"abcd"[..], 4).unwrap(), "abcd");
+        let err = read_capped(&b"abcde"[..], 4).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("boom"))
+            }
+        }
+        let err = read_capped(Broken, 4).unwrap_err();
+        assert!(err.contains("boom"), "{err}");
+    }
+
+    #[test]
     fn default_team_config_normalizes_mid_form_advisor_model() {
         let mut input = TeamConfigInput::new("/t");
         input.advisor_model = "opus-5-5".to_string();
@@ -584,9 +622,8 @@ mod tests {
 
     #[test]
     fn default_team_config_matches_python() {
-        // The Python golden was captured with ADVISOR_* env cleared; clear them
-        // here too so the no-env path is exercised deterministically. These vars
-        // are not read by any other test in this crate.
+        // The Python golden was captured with ADVISOR_* env cleared, so the
+        // check only runs when none of these vars are exported.
         for k in [
             "ADVISOR_MODEL",
             "ADVISOR_RUNNER_MODEL",
@@ -601,14 +638,10 @@ mod tests {
             "ADVISOR_EXPLORER_OUTPUT_CHAR_CEILING",
             "ADVISOR_EXPLORER_FILE_READ_CEILING",
         ] {
-            // Only mutate the environment when the developer's shell actually
-            // exports the var, so a normal (multi-threaded) test run never
-            // touches it.
+            // Never mutate the environment from a parallel test (UB): skip instead.
             if std::env::var_os(k).is_some() {
-                // SAFETY: reached only when an ADVISOR_* var is exported; other
-                // tests may read env concurrently, so run with
-                // `--test-threads=1` in that case.
-                unsafe { std::env::remove_var(k) };
+                eprintln!("skipping golden check: {k} is exported; unset ADVISOR_* to run it");
+                return;
             }
         }
 

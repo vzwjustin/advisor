@@ -10,6 +10,7 @@ pub const DEFAULT_CHAR_CEILING: usize = 80_000;
 pub const DEFAULT_FILE_READ_CEILING: usize = 20;
 pub const SOFT_WARN_FRACTION: f64 = 0.60;
 pub const ROTATE_FRACTION: f64 = 0.80;
+const MIN_CHAR_CEILING: usize = 5;
 
 pub const SCOPE_STAGES: &[&str] = &["reading", "hypothesizing", "confirming", "fixing", "done"];
 
@@ -52,6 +53,10 @@ pub fn new_budget(
     if cc == 0 {
         return Err("char_ceiling must be > 0".to_string());
     }
+    // Below 5 the truncated 60%/80% thresholds collapse to 0 or to each other.
+    if cc < MIN_CHAR_CEILING {
+        return Err(format!("char_ceiling must be >= {MIN_CHAR_CEILING}"));
+    }
     if frc == 0 {
         return Err("file_read_ceiling must be > 0".to_string());
     }
@@ -85,6 +90,8 @@ pub fn parse_scope_anchor(text: &str) -> Vec<ScopeAnchor> {
                 .unwrap_or_default();
             ScopeAnchor { file_path, stage }
         })
+        // The advisor prompt's `SCOPE: <file_path> · <stage>` template is not a file read.
+        .filter(|a| !(a.file_path.starts_with('<') && a.file_path.ends_with('>')))
         .collect()
 }
 
@@ -475,5 +482,33 @@ mod tests {
         let (rot_msg2, _) = format_budget_nudge(&b_rot);
         assert!(rot_msg2.is_none());
         assert!(g["nudge_rotate_no_double"].is_null());
+    }
+
+    #[test]
+    fn tiny_char_ceilings_are_rejected() {
+        for cc in 0..MIN_CHAR_CEILING {
+            assert!(new_budget("r", Some(cc), None, None).is_err(), "{cc}");
+        }
+        // Smallest accepted ceiling: distinct, non-zero thresholds, fresh runner is Ok.
+        let b = new_budget("r", Some(MIN_CHAR_CEILING), None, None).unwrap();
+        assert_eq!(budget_status(&b), BudgetStatus::Ok);
+        let soft = update_budget(&b, "xxx", false, None);
+        assert_eq!(budget_status(&soft), BudgetStatus::SoftWarn);
+        let rot = update_budget(&b, "xxxx", false, None);
+        assert_eq!(budget_status(&rot), BudgetStatus::Rotate);
+    }
+
+    #[test]
+    fn placeholder_scope_anchors_are_not_file_reads() {
+        assert!(parse_scope_anchor("SCOPE: <file_path> · <stage>").is_empty());
+        assert!(parse_scope_anchor("SCOPE: <none> · reading").is_empty());
+        let b = new_budget("r", None, None, None).unwrap();
+        let b2 = update_budget(
+            &b,
+            "SCOPE: <none> · reading\nSCOPE: a.py · reading",
+            false,
+            None,
+        );
+        assert_eq!(b2.files_read, vec!["a.py".to_string()]);
     }
 }

@@ -39,9 +39,23 @@ fn run_git_z(cwd: &Path, args: &[&str]) -> Result<Vec<Vec<u8>>, String> {
         .collect())
 }
 
+/// Repo-local config comes from the (untrusted) checkout under review: never let
+/// it name a command (`core.fsmonitor`) or a hooks directory for our git calls.
+const GIT_HARDENING_ARGS: [&str; 4] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+];
+
+fn git_command(args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(GIT_HARDENING_ARGS).args(args);
+    cmd
+}
+
 fn run_git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut child = match Command::new("git")
-        .args(args)
+    let mut child = match git_command(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -172,14 +186,36 @@ fn resolve_files(repo: &Path, rel_paths: &[Vec<u8>]) -> Vec<String> {
 /// Files changed between `ref` and the working tree. Mirrors `files_since`.
 pub fn files_since(target: &Path, git_ref: &str) -> Result<Vec<String>, String> {
     let repo = repo_root(target)?;
-    let lines = run_git_z(&repo, &["diff", "--name-only", "-z", git_ref, "--"])?;
+    let lines = run_git_z(
+        &repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "-z",
+            git_ref,
+            "--",
+        ],
+    )?;
     Ok(resolve_files(&repo, &lines))
 }
 
 /// Files currently staged. Mirrors `files_staged`.
 pub fn files_staged(target: &Path) -> Result<Vec<String>, String> {
     let repo = repo_root(target)?;
-    let lines = run_git_z(&repo, &["diff", "--name-only", "-z", "--cached", "--"])?;
+    let lines = run_git_z(
+        &repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "-z",
+            "--cached",
+            "--",
+        ],
+    )?;
     Ok(resolve_files(&repo, &lines))
 }
 
@@ -187,7 +223,18 @@ pub fn files_staged(target: &Path) -> Result<Vec<String>, String> {
 pub fn files_branch(target: &Path, base_ref: &str) -> Result<Vec<String>, String> {
     let repo = repo_root(target)?;
     let spec = format!("{base_ref}...HEAD");
-    let lines = run_git_z(&repo, &["diff", "--name-only", "-z", &spec, "--"])?;
+    let lines = run_git_z(
+        &repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "-z",
+            &spec,
+            "--",
+        ],
+    )?;
     Ok(resolve_files(&repo, &lines))
 }
 
@@ -285,6 +332,73 @@ mod tests {
         let t = Path::new(".");
         assert!(resolve_git_scope(t, Some("main"), true, None).is_err());
         assert!(resolve_git_scope(t, None, false, None).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn git_runs_with_repo_config_hardening() {
+        let cmd = git_command(&["diff", "--name-only"]);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "diff",
+                "--name-only"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_local_fsmonitor_command_is_not_executed() {
+        use std::os::unix::fs::PermissionsExt;
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "."]);
+        std::fs::write(repo.join("a.py"), "x=1\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "a"]);
+        std::fs::write(repo.join("b.py"), "y=1\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "b"]);
+
+        let marker = tmp.path().join("marker");
+        let script = tmp.path().join("fsmonitor.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(
+            &repo,
+            &["config", "core.fsmonitor", &script.to_string_lossy()],
+        );
+
+        let since = files_since(&repo, "HEAD~1").unwrap();
+        assert_eq!(since.len(), 1, "{since:?}");
+        assert!(!marker.exists(), "repo-local core.fsmonitor was executed");
     }
 }
 

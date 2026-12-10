@@ -22,6 +22,12 @@ pub const CHARS_PER_TOKEN: f64 = 3.5;
 /// Pricing snapshot date `PRICING_AS_OF` (year, month, day).
 pub const PRICING_AS_OF: (i32, u32, u32) = (2026, 11, 3);
 
+/// Ceiling on a user-supplied price (cents per Mtok) so cost arithmetic cannot overflow.
+const MAX_PRICE_CENTS_PER_MTOK: i64 = 1_000_000_000;
+
+/// Ceiling on `max_fixes_per_runner` so `fix_rounds` arithmetic cannot overflow.
+const MAX_FIXES_PER_RUNNER: i64 = 10_000;
+
 /// Days after which the bundled default pricing is considered stale.
 pub const PRICING_STALE_DAYS: i64 = 180;
 
@@ -169,6 +175,11 @@ pub fn estimate_cost(
             "max_fixes_per_runner must be >= 0 (got {max_fixes_per_runner}); 0 disables fix waves, negative is not meaningful"
         ));
     }
+    if max_fixes_per_runner > MAX_FIXES_PER_RUNNER {
+        return Err(format!(
+            "max_fixes_per_runner must be <= {MAX_FIXES_PER_RUNNER} (got {max_fixes_per_runner})"
+        ));
+    }
 
     let runner_limit = max_runners.map(|m| m.max(0)).unwrap_or(5);
     let runner_count: i64 = if let Some(b) = batches.filter(|b| !b.is_empty()) {
@@ -256,8 +267,9 @@ pub fn estimate_cost(
     };
     let (exp_in_c, exp_out_c) = *pricing.get(exp_fam).unwrap_or(&pricing["haiku"]);
 
+    // f64 products: token counts times caller-supplied prices must not wrap in i64.
     let dollars = |it: i64, ot: i64, ic: i64, oc: i64| -> f64 {
-        (it * ic + ot * oc) as f64 / 1_000_000.0 / 100.0
+        (it as f64 * ic as f64 + ot as f64 * oc as f64) / 1_000_000.0 / 100.0
     };
     let adv_cost_min = dollars(advisor_in_min, advisor_out_min, adv_in_c, adv_out_c);
     let adv_cost_max = dollars(advisor_in_max, advisor_out_max, adv_in_c, adv_out_c);
@@ -443,6 +455,12 @@ pub fn load_pricing(path: &Path) -> Result<HashMap<String, (i64, i64)>, String> 
                 path.display()
             ));
         }
+        if in_c > MAX_PRICE_CENTS_PER_MTOK || out_c > MAX_PRICE_CENTS_PER_MTOK {
+            return Err(format!(
+                "pricing file {}: family '{family}' cents values must be <= {MAX_PRICE_CENTS_PER_MTOK} per Mtok",
+                path.display()
+            ));
+        }
         out.insert(family.to_string(), (in_c, out_c));
     }
     Ok(out)
@@ -593,5 +611,81 @@ mod pricing_overflow_tests {
         .unwrap();
         let err = load_pricing(&p).unwrap_err();
         assert!(err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn pricing_above_the_ceiling_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("p.json");
+        std::fs::write(
+            &p,
+            r#"{"opus":{"input":2000000000000000,"output":1},"sonnet":[1,1],"haiku":[1,1]}"#,
+        )
+        .unwrap();
+        let err = load_pricing(&p).unwrap_err();
+        assert!(err.contains("must be <="), "{err}");
+        std::fs::write(
+            &p,
+            r#"{"opus":[1000000000,1000000000],"sonnet":[1,1],"haiku":[1,1]}"#,
+        )
+        .unwrap();
+        assert!(load_pricing(&p).is_ok());
+    }
+
+    fn one_task() -> Vec<FocusTask> {
+        vec![FocusTask {
+            file_path: "nope.py".into(),
+            priority: 5,
+            prompt: "p".into(),
+        }]
+    }
+
+    #[test]
+    fn huge_prices_do_not_wrap_the_estimate() {
+        // 4500 system tokens * 2e15 cents overflows i64 arithmetic.
+        let pricing: HashMap<String, (i64, i64)> = ["opus", "sonnet", "haiku"]
+            .iter()
+            .map(|f| {
+                (
+                    f.to_string(),
+                    (2_000_000_000_000_000, 2_000_000_000_000_000),
+                )
+            })
+            .collect();
+        let est = estimate_cost(
+            &one_task(),
+            None,
+            "opus",
+            "sonnet",
+            2,
+            Some(5),
+            "haiku",
+            0,
+            Some(&pricing),
+            None,
+        )
+        .unwrap();
+        assert!(est.cost_usd_min > 0.0 && est.cost_usd_max >= est.cost_usd_min);
+    }
+
+    #[test]
+    fn max_fixes_per_runner_is_bounded() {
+        let run = |n: i64| {
+            estimate_cost(
+                &one_task(),
+                None,
+                "opus",
+                "sonnet",
+                n,
+                Some(5),
+                "haiku",
+                0,
+                None,
+                None,
+            )
+        };
+        let err = run(i64::MAX).unwrap_err();
+        assert!(err.contains("max_fixes_per_runner must be <="), "{err}");
+        assert!(run(MAX_FIXES_PER_RUNNER).is_ok());
     }
 }
