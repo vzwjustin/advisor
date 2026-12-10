@@ -56,20 +56,30 @@ pub fn writeln_stdout(text: &str) -> StdoutWrite {
     }
 }
 
-// Matches CSI sequences (`\x1b[ ... letter`) and OSC sequences
-// (`\x1b] ... BEL|ESC\`). Mirrors `_ANSI_STRIP_RE` in the Python source:
-//   r"\x1b\[[\d;?]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+// Matches, in order: a full CSI sequence (7-bit `ESC [` or 8-bit U+009B, then
+// parameter, intermediate and final bytes per ECMA-48); a terminated string
+// sequence (OSC `]`, DCS `P`, SOS `X`, PM `^`, APC `_`, or their 8-bit
+// introducers) ending in BEL, ST (`ESC \`) or U+009C; any other ESC sequence
+// (`ESC c`, `ESC ( 0`, ...).
 static ANSI_STRIP_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\x1b\[[\d;?]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-        .expect("ANSI strip regex is a valid compile-time constant")
+    Regex::new(
+        r"(?:\x1b\[|\x{9b})[0-?]*[ -/]*[@-~]|(?:\x1b[\]PX^_]|[\x{90}\x{98}\x{9d}\x{9e}\x{9f}])[^\x07\x1b\x{9c}]*(?:\x07|\x{9c}|\x1b\\)|\x1b[ -/]*[0-~]",
+    )
+    .expect("ANSI strip regex is a valid compile-time constant")
 });
 
-/// Remove ANSI CSI and OSC escape sequences from `text`.
+/// Remove terminal escape sequences and control characters from `text`.
 ///
-/// Safe for untrusted input copied from a target repository. Mirrors Python
-/// `strip_ansi`.
+/// Safe for untrusted input copied from a target repository: after the escape
+/// sequences are removed, every remaining control character (a stray ESC from
+/// an unterminated sequence, `\r`, backspace, DEL, C1) is dropped too, except
+/// `\t` and `\n`.
 pub fn strip_ansi(text: &str) -> String {
-    ANSI_STRIP_RE.replace_all(text, "").into_owned()
+    ANSI_STRIP_RE
+        .replace_all(text, "")
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\t' | '\n'))
+        .collect()
 }
 
 #[cfg(test)]
@@ -91,6 +101,42 @@ mod tests {
     #[test]
     fn leaves_plain_text() {
         assert_eq!(strip_ansi("plain text"), "plain text");
+        assert_eq!(
+            strip_ansi("tab\there\nnew line — ✓"),
+            "tab\there\nnew line — ✓"
+        );
+    }
+
+    #[test]
+    fn strips_every_escape_family() {
+        for (input, want) in [
+            ("a\x1bP1$r0m\x1b\\b", "ab"),                // DCS
+            ("a\x1b_Gi=1;payload\x1b\\b", "ab"),         // APC
+            ("a\x1b^private\x1b\\b", "ab"),              // PM
+            ("a\x1bXsos\x07b", "ab"),                    // SOS
+            ("a\x1bcb", "ab"),                           // RIS
+            ("a\x1b(0b", "ab"),                          // charset switch
+            ("a\x1b[1 qb", "ab"),                        // CSI with intermediate
+            ("a\x1b[>cb", "ab"),                         // CSI with `>` param
+            ("a\x1b[38:2:1:2:3mb", "ab"),                // CSI with `:` params
+            ("a\u{9b}31mb\u{9b}2Jc", "abc"),             // 8-bit CSI
+            ("a\u{9d}0;title\u{9c}b", "ab"),             // 8-bit OSC
+            ("a\u{90}data\u{9c}b", "ab"),                // 8-bit DCS
+            ("a\x1b]0;unterminated", "a0;unterminated"), // no ESC survives
+        ] {
+            let got = strip_ansi(input);
+            assert_eq!(got, want, "input {input:?}");
+            assert!(!got.contains('\x1b'), "ESC left in {input:?}");
+        }
+    }
+
+    #[test]
+    fn drops_bare_control_characters_but_keeps_tab_and_newline() {
+        assert_eq!(strip_ansi("a\rb\x08c\x7fd\u{85}e\x00f"), "abcdef");
+        assert_eq!(
+            strip_ansi("line one\r\nline two\tx"),
+            "line one\nline two\tx"
+        );
     }
 
     #[test]

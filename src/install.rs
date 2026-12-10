@@ -137,6 +137,7 @@ pub struct Status {
     pub skill: ComponentStatus,
     pub opt_out: bool,
     pub update_skill: Option<ComponentStatus>,
+    pub codex_skill: Option<ComponentStatus>,
     pub harness_types: HarnessTypesStatus,
 }
 
@@ -222,8 +223,10 @@ fn read_text_capped(path: &Path, max_bytes: usize) -> Result<String, std::io::Er
 
 /// Like [`read_text_capped`], but refuses a file that is not valid UTF-8
 /// instead of replacing the bad bytes: this is the user's own `CLAUDE.md`, and
-/// rewriting it must not silently corrupt it.
-fn read_text_strict(path: &Path, max_bytes: usize) -> Result<String, std::io::Error> {
+/// rewriting it must not silently corrupt it. Returns the text with line
+/// endings normalised to `\n`, and whether the file used `\r\n` (so the caller
+/// can write it back that way).
+fn read_text_strict(path: &Path, max_bytes: usize) -> Result<(String, bool), std::io::Error> {
     let data = std::fs::read(path)?;
     if data.len() > max_bytes {
         return Err(std::io::Error::other(format!(
@@ -240,11 +243,13 @@ fn read_text_strict(path: &Path, max_bytes: usize) -> Result<String, std::io::Er
             ),
         )
     })?;
-    Ok(s.replace("\r\n", "\n").replace('\r', "\n"))
+    let crlf = s.contains("\r\n");
+    Ok((s.replace("\r\n", "\n").replace('\r', "\n"), crlf))
 }
 
-/// Mode for every file the installer writes (CLAUDE.md, SKILL.md files, the
-/// update-check cache). Set with fchmod, so the umask does not change it.
+/// Mode for every NEW file the installer writes (CLAUDE.md, SKILL.md files, the
+/// update-check cache); an existing file keeps its own mode. Set with fchmod,
+/// so the umask does not change it.
 const INSTALLED_FILE_MODE: u32 = 0o644;
 
 /// Error unless no existing component of `dir` (or above it) is a symlink.
@@ -273,9 +278,12 @@ fn reject_symlinked_parents(dir: &Path) -> Result<(), std::io::Error> {
 /// - Creates the temp file with `O_CREAT | O_EXCL` (and `O_NOFOLLOW` on Unix),
 ///   so a file or symlink planted at the temp name makes the write fail
 ///   instead of redirecting it.
-/// - Creates the temp file with [`INSTALLED_FILE_MODE`], then fchmods it to
-///   exactly that mode before the rename. If the filesystem refuses chmod, the
-///   file keeps `0644 & !umask`.
+/// - Creates the temp file with the mode of an existing `target` (so a `0600`
+///   `CLAUDE.md` stays private), or [`INSTALLED_FILE_MODE`] for a new file, then
+///   fchmods it to exactly that mode before the rename. If the filesystem
+///   refuses chmod, the file keeps `mode & !umask`.
+/// - The rename gives `target` a new inode, so a hard link to the old file is
+///   not updated.
 /// - Removes the temp file if any step before the rename fails.
 fn atomic_write(
     target: &Path,
@@ -310,15 +318,21 @@ fn atomic_write(
             .unwrap_or(0)
     ));
 
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(target)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(INSTALLED_FILE_MODE)
+    };
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         // Create with the final mode, so a refused fchmod below still leaves
-        // `0644 & !umask`, never an owner-only file.
-        opts.custom_flags(libc::O_NOFOLLOW)
-            .mode(INSTALLED_FILE_MODE);
+        // `mode & !umask`.
+        opts.custom_flags(libc::O_NOFOLLOW).mode(mode);
     }
     let mut fh = opts.open(&tmp)?;
 
@@ -330,7 +344,7 @@ fn atomic_write(
             use std::os::unix::fs::PermissionsExt;
             // Exact mode regardless of umask. Best effort: FAT and some
             // container mounts refuse chmod; the create mode above applies then.
-            let _ = fh.set_permissions(std::fs::Permissions::from_mode(INSTALLED_FILE_MODE));
+            let _ = fh.set_permissions(std::fs::Permissions::from_mode(mode));
         }
         drop(fh);
         std::fs::rename(&tmp, target)
@@ -436,6 +450,44 @@ fn strip_all_blocks(text: &str) -> String {
         .unwrap()
     });
     BLOCK_DOTALL.replace_all(text, "").into_owned()
+}
+
+/// Undo the `\r\n` -> `\n` normalisation of [`read_text_strict`] before a write,
+/// so a Windows-edited file keeps its line endings. A lone `\r` is not kept.
+fn restore_line_endings(text: String, crlf: bool) -> String {
+    if crlf {
+        text.replace('\n', "\r\n")
+    } else {
+        text
+    }
+}
+
+/// Error unless the advisor markers in `text` strictly alternate START, END,
+/// START, END, ... A stray marker would make the non-greedy block regex pair an
+/// orphan START with the next block's END and delete the user's text between
+/// them, so the file is refused before any rewrite.
+fn check_marker_pairing(text: &str, path: &Path) -> Result<(), std::io::Error> {
+    let mut markers: Vec<(usize, bool)> = text
+        .match_indices(START_MARKER)
+        .map(|(i, _)| (i, true))
+        .chain(text.match_indices(END_MARKER).map(|(i, _)| (i, false)))
+        .collect();
+    markers.sort_unstable();
+    let paired = markers.len() % 2 == 0
+        && markers
+            .iter()
+            .enumerate()
+            .all(|(n, (_, is_start))| *is_start == (n % 2 == 0));
+    if paired {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "{} has an advisor start marker with no end marker, or an end marker with no start marker; remove the stray `{START_MARKER}` / `{END_MARKER}` line (and any old advisor text beside it) by hand, then run `advisor install` again",
+            path.display()
+        ),
+    ))
 }
 
 pub fn apply_nudge(existing: &str, body: &str) -> (String, InstallAction) {
@@ -564,23 +616,15 @@ pub fn install(path: Option<&Path>, body: &str) -> Result<InstallResult, std::io
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let current = match read_text_strict(&target, CLAUDE_MD_MAX_BYTES) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+    let (current, crlf) = match read_text_strict(&target, CLAUDE_MD_MAX_BYTES) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
         Err(e) => return Err(e),
     };
-    if current.contains(START_MARKER) && !current.contains(END_MARKER) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "{} has an advisor start marker but no end marker; remove the `{START_MARKER}` line (and any old advisor text after it) by hand, then run `advisor install` again",
-                target.display()
-            ),
-        ));
-    }
+    check_marker_pairing(&current, &target)?;
     let (new_contents, action) = apply_nudge(&current, body);
     if action != InstallAction::Unchanged {
-        atomic_write(&target, &new_contents, strict)?;
+        atomic_write(&target, &restore_line_endings(new_contents, crlf), strict)?;
     }
     Ok(InstallResult {
         path: target,
@@ -592,8 +636,8 @@ pub fn install(path: Option<&Path>, body: &str) -> Result<InstallResult, std::io
 pub fn uninstall_nudge(path: Option<&Path>) -> Result<InstallResult, std::io::Error> {
     let (target, strict) = install_target(path, default_claude_md, "nudge")?;
     reject_parent_file(&target)?;
-    let current = match read_text_strict(&target, CLAUDE_MD_MAX_BYTES) {
-        Ok(s) => s,
+    let (current, crlf) = match read_text_strict(&target, CLAUDE_MD_MAX_BYTES) {
+        Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(InstallResult {
                 path: target,
@@ -603,9 +647,10 @@ pub fn uninstall_nudge(path: Option<&Path>) -> Result<InstallResult, std::io::Er
         }
         Err(e) => return Err(e),
     };
+    check_marker_pairing(&current, &target)?;
     let (new_contents, action) = remove_nudge(&current);
     if action != InstallAction::Absent {
-        atomic_write(&target, &new_contents, strict)?;
+        atomic_write(&target, &restore_line_endings(new_contents, crlf), strict)?;
     }
     Ok(InstallResult {
         path: target,
@@ -722,7 +767,27 @@ pub fn uninstall_update_skill(path: Option<&Path>) -> Result<InstallResult, std:
     })
 }
 
+/// Remove the Codex skill that [`install_codex_skill`] writes.
+pub fn uninstall_codex_skill(path: Option<&Path>) -> Result<InstallResult, std::io::Error> {
+    let target = path
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(default_codex_skill_path);
+    uninstall_skill(Some(&target))
+}
+
 // ── status ────────────────────────────────────────────────────────────────
+
+/// Status of the Codex skill file at `path`; `None` when it is not installed
+/// (it is only installed when `codex` is on PATH).
+fn codex_skill_status(path: &Path, bundled: &str) -> Option<ComponentStatus> {
+    path.exists().then(|| ComponentStatus {
+        name: "codex_skill".to_string(),
+        path: path.to_path_buf(),
+        present: true,
+        current: read_text_capped(path, SKILL_MD_MAX_BYTES)
+            .is_ok_and(|text| text.trim() == bundled.trim()),
+    })
+}
 
 pub fn get_installed_skill_version(path: Option<&Path>) -> Option<String> {
     let target = path
@@ -831,6 +896,7 @@ pub fn get_status(
         },
         opt_out,
         update_skill: update_status,
+        codex_skill: codex_skill_status(&default_codex_skill_path(), &bundled_skill),
         harness_types,
     }
 }
@@ -870,54 +936,21 @@ subagent_type: "generalPurpose""#;
 
 // ── changelog ─────────────────────────────────────────────────────────────
 
-const CHANGELOG_MAX_BYTES: usize = 1_048_576;
-
-static CHANGELOG_PATHS: &[&str] = &["CHANGELOG.md"];
+/// advisor's own CHANGELOG, embedded at build time. It is never read from the
+/// current directory or the executable's directory: `advisor changelog` run
+/// inside another project must not print that project's file.
+static BUNDLED_CHANGELOG: &str = include_str!("../CHANGELOG.md");
 
 static SECTION_START_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^## \[([^\]]+)\]([^\n]*)").unwrap());
 
-fn read_changelog() -> Option<String> {
-    // look relative to the executable, then CWD
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-    let search_roots: Vec<PathBuf> = std::iter::once(std::env::current_dir().ok())
-        .chain(
-            exe_dir
-                .map(|d| {
-                    // walk up to find CHANGELOG.md
-                    let mut dirs = Vec::new();
-                    let mut cur = d.as_path().to_path_buf();
-                    for _ in 0..4 {
-                        dirs.push(cur.clone());
-                        if let Some(p) = cur.parent() {
-                            cur = p.to_path_buf();
-                        } else {
-                            break;
-                        }
-                    }
-                    dirs.into_iter().map(Some)
-                })
-                .into_iter()
-                .flatten(),
-        )
-        .flatten()
-        .collect();
-    for root in &search_roots {
-        for name in CHANGELOG_PATHS {
-            let candidate = root.join(name);
-            if let Ok(text) = read_text_capped(&candidate, CHANGELOG_MAX_BYTES) {
-                return Some(text);
-            }
-        }
-    }
-    None
-}
-
 /// Parse a CHANGELOG body into `(version, heading_rest, body)` tuples newest-first.
 /// Skips `[Unreleased]`. When `since` is provided, only sections strictly newer.
+/// Terminal escapes and control characters are stripped first, because `text`
+/// may be the remote changelog.
 pub fn parse_changelog_sections(text: &str, since: Option<&str>) -> Vec<(String, String, String)> {
+    let text = crate::style::strip_ansi(text);
+    let text = text.as_str();
     // Collect (start_byte, version, heading_rest) for every ## [X] header.
     let mut headers: Vec<(usize, String, String)> = Vec::new();
     for cap in SECTION_START_RE.captures_iter(text) {
@@ -968,15 +1001,11 @@ pub fn parse_changelog_sections(text: &str, since: Option<&str>) -> Vec<(String,
 }
 
 pub fn load_changelog_sections(since: Option<&str>) -> Vec<(String, String, String)> {
-    match read_changelog() {
-        Some(text) => parse_changelog_sections(&text, since),
-        None => Vec::new(),
-    }
+    parse_changelog_sections(BUNDLED_CHANGELOG, since)
 }
 
 pub fn load_release_notes(version: &str) -> Option<String> {
-    let text = read_changelog()?;
-    let sections = parse_changelog_sections(&text, None);
+    let sections = parse_changelog_sections(BUNDLED_CHANGELOG, None);
     sections
         .into_iter()
         .find(|(v, _, _)| v == version)
@@ -1057,6 +1086,20 @@ pub fn check_for_update_cached(
     ttl_seconds: u64,
     cache_path: Option<&Path>,
 ) -> Option<String> {
+    check_for_update_with(current, ttl_seconds, cache_path, || {
+        fetch_latest_release_version(5)
+    })
+}
+
+/// [`check_for_update_cached`] with the release lookup injected. A failed lookup
+/// is recorded as `attempted_at`, so the TTL throttles retries while offline too
+/// instead of blocking every call on the fetch timeout.
+fn check_for_update_with(
+    current: &str,
+    ttl_seconds: u64,
+    cache_path: Option<&Path>,
+    fetch: impl FnOnce() -> Option<String>,
+) -> Option<String> {
     let path = cache_path
         .map(|p| p.to_path_buf())
         .unwrap_or_else(update_check_cache_path);
@@ -1067,6 +1110,7 @@ pub fn check_for_update_cached(
 
     let mut cached_latest: Option<String> = None;
     let mut cached_at: u64 = 0;
+    let mut attempted_at: u64 = 0;
 
     if path.exists() {
         if let Ok(text) = read_text_capped(&path, 4096) {
@@ -1079,32 +1123,33 @@ pub fn check_for_update_cached(
                 if let Some(checked_at_val) = val.get("checked_at").and_then(|v| v.as_u64()) {
                     cached_at = checked_at_val;
                 }
+                if let Some(attempted_at_val) = val.get("attempted_at").and_then(|v| v.as_u64()) {
+                    attempted_at = attempted_at_val;
+                }
             }
         }
     }
 
-    let elapsed = now.saturating_sub(cached_at);
-    let latest = if cached_latest.is_some() && elapsed < ttl_seconds {
+    let fresh = |t: u64| now.saturating_sub(t) < ttl_seconds;
+    let latest = if (cached_latest.is_some() && fresh(cached_at)) || fresh(attempted_at) {
         cached_latest
     } else {
-        let fetched = fetch_latest_release_version(5);
-        if fetched.is_none() {
-            cached_latest
-        } else {
-            if let Some(ref ver) = fetched {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let payload = serde_json::json!({
-                    "latest": ver,
-                    "checked_at": now
-                });
-                if let Ok(text) = serde_json::to_string(&payload) {
-                    let _ = atomic_write(&path, &text, false);
-                }
-            }
-            fetched
+        let fetched = fetch();
+        let payload = match &fetched {
+            Some(ver) => serde_json::json!({ "latest": ver, "checked_at": now }),
+            None => serde_json::json!({
+                "latest": cached_latest,
+                "checked_at": cached_at,
+                "attempted_at": now
+            }),
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
         }
+        if let Ok(text) = serde_json::to_string(&payload) {
+            let _ = atomic_write(&path, &text, false);
+        }
+        fetched.or(cached_latest)
     };
 
     let lat = latest?;
@@ -1198,18 +1243,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn atomic_write_sets_0644_and_leaves_no_temp_files() {
+    fn atomic_write_keeps_existing_mode_sets_0644_on_new_and_leaves_no_temp_files() {
         use std::os::unix::fs::PermissionsExt;
+        let mode_of = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let tmp = tempfile::TempDir::new().unwrap();
         let target = tmp.path().join("SKILL.md");
         std::fs::write(&target, "old").unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
 
+        // An existing owner-only file must not become world-readable.
         atomic_write(&target, "new", false).unwrap();
-
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
-        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o644);
+        assert_eq!(mode_of(&target), 0o600);
+
+        // A new file gets INSTALLED_FILE_MODE whatever the umask.
+        let fresh = tmp.path().join("fresh.md");
+        atomic_write(&fresh, "x", false).unwrap();
+        assert_eq!(mode_of(&fresh), 0o644);
         let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
             .unwrap()
             .filter_map(|e| e.ok())
@@ -1428,6 +1478,211 @@ mod claude_md_safety_tests {
         let err = install(Some(&p), "body").unwrap_err();
         assert!(err.to_string().contains("no end marker"), "{err}");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), original);
+    }
+
+    #[test]
+    fn install_refuses_complete_block_followed_by_orphan_start_and_keeps_user_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("CLAUDE.md");
+        let original =
+            format!("P\n{START_MARKER}\nold\n{END_MARKER}\nnotes\n{START_MARKER}\nmine\n");
+        std::fs::write(&p, &original).unwrap();
+        // Run twice: the second run used to pair the orphan START with the new
+        // block's END and delete `mine`.
+        for _ in 0..2 {
+            let err = install(Some(&p), "body").unwrap_err();
+            assert!(err.to_string().contains("no end marker"), "{err}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn install_refuses_end_marker_before_start_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("CLAUDE.md");
+        for original in [
+            format!("a\n{END_MARKER}\nb\n{START_MARKER}\nmine\n{END_MARKER}\n"),
+            format!("a\n{END_MARKER}\nmine\n"),
+            format!("{START_MARKER}\nx\n{START_MARKER}\ny\n{END_MARKER}\n"),
+        ] {
+            std::fs::write(&p, &original).unwrap();
+            let err = install(Some(&p), "body").unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn install_still_replaces_two_well_formed_blocks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("CLAUDE.md");
+        let block = format!("{START_MARKER}\nold\n{END_MARKER}\n");
+        std::fs::write(&p, format!("{block}mine\n{block}")).unwrap();
+        install(Some(&p), "body").unwrap();
+        let out = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(out.matches(START_MARKER).count(), 1);
+        assert!(out.contains("mine") && out.contains("body"), "{out}");
+    }
+
+    #[test]
+    fn uninstall_refuses_orphan_marker_and_leaves_file_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("CLAUDE.md");
+        for original in [
+            format!("P\n{START_MARKER}\nold\n{END_MARKER}\nnotes\n{START_MARKER}\nmine\n"),
+            format!("a\n{END_MARKER}\nb\n{START_MARKER}\nmine\n{END_MARKER}\n"),
+            format!("mine\n{START_MARKER}\nold\n"),
+        ] {
+            std::fs::write(&p, &original).unwrap();
+            let err = uninstall_nudge(Some(&p)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn install_and_uninstall_keep_crlf_line_endings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("CLAUDE.md");
+        std::fs::write(&p, "line one\r\nline two\r\n").unwrap();
+
+        install(Some(&p), "body").unwrap();
+        let installed = std::fs::read(&p).unwrap();
+        let text = String::from_utf8(installed).unwrap();
+        assert!(text.starts_with("line one\r\nline two\r\n"), "{text:?}");
+        assert!(text.contains(START_MARKER));
+        assert!(
+            !text.replace("\r\n", "").contains('\n'),
+            "bare LF in CRLF file: {text:?}"
+        );
+
+        // A second install changes nothing.
+        assert_eq!(
+            install(Some(&p), "body").unwrap().action,
+            InstallAction::Unchanged
+        );
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+
+        uninstall_nudge(Some(&p)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "line one\r\nline two\r\n"
+        );
+    }
+
+    #[test]
+    fn install_leaves_lf_files_with_lf_endings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("CLAUDE.md");
+        std::fs::write(&p, "line one\n").unwrap();
+        install(Some(&p), "body").unwrap();
+        assert!(!std::fs::read_to_string(&p).unwrap().contains('\r'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_keeps_the_mode_of_an_existing_claude_md() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("CLAUDE.md");
+        std::fs::write(&p, "private notes\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        install(Some(&p), "body").unwrap();
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn failed_update_check_is_throttled_by_the_ttl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("sub").join("update-check.json");
+
+        // Offline, nothing cached: one fetch, remembered as an attempt.
+        let mut calls = 0;
+        let res = check_for_update_with("0.8.7", 86400, Some(&cache), || {
+            calls += 1;
+            None
+        });
+        assert_eq!((res, calls), (None, 1));
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cache).unwrap()).unwrap();
+        assert!(saved["attempted_at"].as_u64().unwrap() > 0, "{saved}");
+
+        // Still offline within the TTL: the fetch must not run again.
+        let res = check_for_update_with("0.8.7", 86400, Some(&cache), || {
+            panic!("fetched again inside the TTL")
+        });
+        assert_eq!(res, None);
+
+        // An old attempt is retried, and a success is cached and returned.
+        std::fs::write(&cache, r#"{"latest":null,"checked_at":0,"attempted_at":1}"#).unwrap();
+        let res = check_for_update_with("0.8.7", 86400, Some(&cache), || Some("0.9.0".into()));
+        assert_eq!(res, Some("0.9.0".to_string()));
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cache).unwrap()).unwrap();
+        assert_eq!(saved["latest"], "0.9.0");
+    }
+
+    #[test]
+    fn failed_update_check_keeps_the_last_known_latest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("update-check.json");
+        std::fs::write(&cache, r#"{"latest":"0.9.0","checked_at":1}"#).unwrap();
+        let res = check_for_update_with("0.8.7", 86400, Some(&cache), || None);
+        assert_eq!(res, Some("0.9.0".to_string()));
+        let res = check_for_update_with("0.8.7", 86400, Some(&cache), || {
+            panic!("fetched again inside the TTL")
+        });
+        assert_eq!(res, Some("0.9.0".to_string()));
+    }
+
+    #[test]
+    fn uninstall_codex_skill_removes_the_file_and_is_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join(".agents/skills/advisor/SKILL.md");
+        let bundled = skill_md();
+
+        assert_eq!(
+            uninstall_codex_skill(Some(&p)).unwrap().action,
+            InstallAction::Absent
+        );
+        assert!(codex_skill_status(&p, &bundled).is_none());
+
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "stale").unwrap();
+        let st = codex_skill_status(&p, &bundled).unwrap();
+        assert!(st.present && !st.current);
+        std::fs::write(&p, &bundled).unwrap();
+        assert!(codex_skill_status(&p, &bundled).unwrap().current);
+
+        assert_eq!(
+            uninstall_codex_skill(Some(&p)).unwrap().action,
+            InstallAction::Removed
+        );
+        assert!(!p.exists());
+        assert!(codex_skill_status(&p, &bundled).is_none());
+    }
+
+    #[test]
+    fn changelog_text_is_sanitised_and_ignores_the_working_directory() {
+        let hostile = "## [9.9.9] - x\n\x1b[2J\x1b]0;owned\x07fixed\rline\x1bPdcs\x1b\\ end\n";
+        let sections = parse_changelog_sections(hostile, None);
+        assert_eq!(sections.len(), 1);
+        let body = &sections[0].2;
+        assert!(
+            !body.chars().any(|c| c.is_control() && c != '\n'),
+            "{body:?}"
+        );
+        assert!(
+            body.contains("fixedline") && body.contains("end"),
+            "{body:?}"
+        );
+
+        // The bundled changelog is advisor's own, embedded: it has this release.
+        let notes = load_release_notes(env!("CARGO_PKG_VERSION"));
+        assert!(notes.is_some_and(|n| !n.is_empty()));
     }
 
     #[test]
