@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **More Chisle rules, in more places.**
+  - The shared token-economy section gains two rules: report fixes as the
+    diff plus at most three short lines, and write security warnings,
+    irreversible actions and ambiguous steps in full.
+  - `advisor install` now writes the section into the `~/.claude/CLAUDE.md`
+    nudge block, so every Claude Code session follows it, with a line saying
+    the user's own reply-style instructions win. Existing blocks update on the
+    next `advisor install`.
+  - This repo's `CLAUDE.md` and `AGENTS.md` carry a short version for agents
+    working on advisor itself. `src/assets/token_economy.txt` stays the single
+    source for the prompts and the nudge.
+
+### Added
+
 - **Chisle token-economy rules in the core prompts.** A new shared section
   (`src/assets/token_economy.txt`, adapted from
   [Chisle](https://github.com/JayPokale/Chisle), MIT) now ships in the advisor,

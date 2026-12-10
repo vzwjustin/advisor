@@ -39,7 +39,12 @@ static BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-pub static NUDGE_BODY: &str = include_str!("assets/nudge_body.txt");
+pub static NUDGE_BODY: &str = concat!(
+    include_str!("assets/nudge_body.txt"),
+    "\n",
+    include_str!("assets/token_economy.txt"),
+    "\nWhere your own instructions set the reply style or format, those take precedence over the prose and structure rules above.\n"
+);
 
 // ── types ─────────────────────────────────────────────────────────────────
 

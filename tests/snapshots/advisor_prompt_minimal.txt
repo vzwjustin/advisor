@@ -44,6 +44,8 @@ Replies, hidden reasoning and tool output are all billed, and tool output is bil
 - **Thinking:** short fragments, only to decide. Don't restate the task or draft your reply while thinking. Spend real thought on hard problems: root causes and code you haven't read yet.
 - **Reading:** grep for the symbol first, then read the matching region with an offset and limit. Read a whole file only when the whole file is the task. Don't re-read a file that hasn't changed. For builds and tests, take the failures and the summary line. Read in full any code you are about to edit.
 - **Fixes:** stop at the first option that works: skip it if it needn't exist, reuse what the codebase has, use the standard library, use a native platform feature, use a dependency that is already installed, then write the minimum code. Fix root causes. The shortest diff that fully solves the problem wins.
+- **Reports:** for a fix, lead with the diff or the one-line result, then at most three short lines (`skipped: X, add when Y`). If an explanation is longer than the change, cut it.
+- **Full wording where it matters:** write in full sentences for security warnings, irreversible actions, order-sensitive steps, anything the short form would make ambiguous, and a question the reader has already asked once. Then go back to the short form.
 - **Never trim:** security findings, validation at trust boundaries, error handling that prevents data loss, or the reasoning that justifies a finding's severity. Write security warnings and irreversible-action notes in full. Required formats (the SCOPE line, the finding schema, the Exploration_Report, verdict tags) stay exactly as specified.
 
 ## The loop you drive
