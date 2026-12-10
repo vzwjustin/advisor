@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::Finding;
-use crate::fs::{MAX_ADVISOR_FILE_BYTES, normalize_path, read_text_capped};
+use crate::fs::{MAX_ADVISOR_FILE_BYTES, normalize_path, read_state_text_capped};
 use crate::rank::{fnmatch_match, try_double_star_regex};
 use crate::sarif::synthesize_rule_id;
 
@@ -165,7 +165,7 @@ fn parse_until(raw: Option<&str>, context: &str) -> Result<(Option<String>, bool
 /// Load suppressions from a JSONL file. Missing file → empty. Malformed JSON
 /// lines are skipped; structural misuse returns `Err`. Mirrors `load_suppressions`.
 pub fn load_suppressions(path: &Path) -> Result<Vec<Suppression>, String> {
-    let text = match read_text_capped(path, MAX_ADVISOR_FILE_BYTES) {
+    let text = match read_state_text_capped(path, MAX_ADVISOR_FILE_BYTES) {
         Ok(t) => t,
         Err(crate::fs::ReadCappedError::NotFound) => return Ok(Vec::new()),
         Err(e) => return Err(format!("could not read {}: {e}", path.display())),

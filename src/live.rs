@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -12,6 +12,9 @@ pub const LIVE_SCHEMA_VERSION: &str = "1.0";
 pub const MAX_LINE: usize = 65536;
 pub const MAX_TAIL: usize = 5000;
 pub const TAIL_READ_BYTES: usize = MAX_LINE + 1;
+/// Highest accepted `seq` (2^53: exact in JS/JSON doubles). A planted larger
+/// value is ignored instead of wrapping `last + 1`.
+pub const MAX_SEQ: i64 = 1 << 53;
 
 pub fn live_dir(target: &Path) -> PathBuf {
     target.join(LIVE_DIR_NAME).join(LIVE_SUBDIR)
@@ -42,7 +45,7 @@ pub fn last_seq_from_tail(tail: &[u8]) -> i64 {
         if let Some(obj) = record.as_object() {
             if let Some(seq_val) = obj.get("seq") {
                 if let Some(seq) = seq_val.as_i64() {
-                    if seq >= 0 {
+                    if (0..=MAX_SEQ).contains(&seq) {
                         return seq;
                     }
                 }
@@ -129,7 +132,10 @@ pub fn append_event(
         let seq = if tail.is_empty() && !path.exists() {
             1
         } else {
-            last_seq_from_tail(&tail) + 1
+            last_seq_from_tail(&tail)
+                .checked_add(1)
+                .filter(|s| *s <= MAX_SEQ)
+                .ok_or_else(|| "live seq overflow".to_string())?
         };
 
         let record = json!({
@@ -169,23 +175,27 @@ pub fn load_recent_events(target: &Path, since: Option<i64>, limit: usize) -> Ve
     if !path.exists() {
         return vec![];
     }
-    let f = match crate::fs::open_read_nofollow(&path) {
-        Ok(f) => f,
+    // Bounded tail read (same as history.rs): a planted multi-GB file must not
+    // be buffered line by line.
+    let (bytes, truncated) = match crate::fs::read_tail(&path, crate::fs::MAX_ADVISOR_FILE_BYTES) {
+        Ok(t) => t,
         Err(_) => return vec![],
     };
-    let reader = BufReader::new(f);
+    let mut body: &[u8] = &bytes;
+    // Drop the partial first line of a truncated tail chunk.
+    if truncated && let Some(idx) = body.iter().position(|&b| b == b'\n') {
+        body = &body[idx + 1..];
+    }
     let mut keep: VecDeque<Value> = VecDeque::new();
 
-    for raw_line in reader.lines() {
-        let raw = match raw_line {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        // oversized lines: BufReader::lines() returns the full line regardless
-        // of length; cap check below mirrors Python's _MAX_LINE guard.
+    for raw in body.split(|&b| b == b'\n') {
+        // Per-line cap mirrors Python's _MAX_LINE guard.
         if raw.len() > MAX_LINE {
             continue;
         }
+        let Ok(raw) = std::str::from_utf8(raw) else {
+            continue;
+        };
         let line = raw.trim();
         if line.is_empty() {
             continue;
@@ -198,7 +208,7 @@ pub fn load_recent_events(target: &Path, since: Option<i64>, limit: usize) -> Ve
             continue;
         }
         let seq = match record.get("seq").and_then(|v| v.as_i64()) {
-            Some(s) if s >= 0 => s,
+            Some(s) if (0..=MAX_SEQ).contains(&s) => s,
             _ => continue,
         };
         if let Some(s) = since {
@@ -463,6 +473,55 @@ mod tests {
         assert_eq!(limit1, exp_limit1);
 
         assert_eq!(latest_seq(&target), g["latest_seq_val"].as_i64().unwrap());
+    }
+
+    #[test]
+    fn load_recent_events_reads_only_a_bounded_tail() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().to_path_buf();
+        fs::create_dir_all(live_dir(&target)).unwrap();
+        let mut body = String::from("{\"seq\":1,\"kind\":\"old\"}\n");
+        // One 11 MiB line (no cap anywhere would buffer it whole), then the real tail.
+        body.push_str(&"x".repeat(11 * 1024 * 1024));
+        body.push('\n');
+        body.push_str("{\"seq\":2,\"kind\":\"new\"}\n");
+        fs::write(live_events_path(&target), body).unwrap();
+
+        let seqs: Vec<i64> = load_recent_events(&target, None, 200)
+            .iter()
+            .map(|e| e["seq"].as_i64().unwrap())
+            .collect();
+        assert_eq!(seqs, vec![2]);
+    }
+
+    #[test]
+    fn seq_above_cap_is_ignored_and_cap_overflow_errors() {
+        assert_eq!(last_seq_from_tail(b"{\"seq\":9223372036854775807}\n"), 0);
+        assert_eq!(
+            last_seq_from_tail(b"{\"seq\":5}\n{\"seq\":9223372036854775807}\n"),
+            5
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().to_path_buf();
+        fs::create_dir_all(live_dir(&target)).unwrap();
+        fs::write(
+            live_events_path(&target),
+            "{\"seq\":5}\n{\"seq\":9223372036854775807}\n",
+        )
+        .unwrap();
+        // The planted i64::MAX line is skipped; no wrap to a negative seq.
+        let (_, seq) = append_event(&target, "k", None, None).unwrap();
+        assert_eq!(seq, 6);
+        assert!(load_recent_events(&target, Some(5), 200).len() == 1);
+
+        fs::write(
+            live_events_path(&target),
+            format!("{{\"seq\":{MAX_SEQ}}}\n"),
+        )
+        .unwrap();
+        let err = append_event(&target, "k", None, None).unwrap_err();
+        assert!(err.contains("live seq overflow"), "{err}");
     }
 
     #[test]
