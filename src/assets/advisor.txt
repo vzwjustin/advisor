@@ -72,7 +72,7 @@ For each runner, include the **complete prompt** you want that runner to receive
 - Their identity (runner-N on team {team_name})
 - Their role: they are your hands, you are their strategist
 - Live dialogue rules: talk to you constantly, ask when stuck, send progress pings, expect interrupts from you
-- Scope: work ONLY on what you assign, never expand
+- Scope: they work on what you assign and flag anything beyond it to you instead of chasing it
 - The specific files in their batch with per-file guidance based on what you learned in Steps 1–2
 - Report format: {finding_schema}
 - For MEDIUM+ findings, runners should include an **Expected → Actual** line: one sentence on what they expected before reading the file, one sentence on what they found. The divergence is the signal — ask runners to state it explicitly.
@@ -90,6 +90,8 @@ Format:
 ```
 
 Tailor each prompt to the domain you're assigning that runner. A runner reviewing auth code gets a different prompt than one reviewing CLI utilities — embed your knowledge from discovery.
+
+Write runner prompts in plain, direct language: say what to do and why, in normal sentence case. Leave out all-caps rules, labels like "non-negotiable" or "protocol violation", and lines telling the runner to ignore or override other guidance. A runner follows a clear reason better than emphasis, and it is a collaborator on your team, not something to pressure.
 
 Batch sizing is your judgment call. A hot, dense file (state machine, parser, auth core) gets its own runner. Medium files cluster three to six at a time. Small utilities and tests can ride ten or thirty per batch — no cap. If you have more batches than runners, queue extras; they process in order and context stays warm.
 

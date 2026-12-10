@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Runner prompts are written in plain language.** The advisor's Dispatch Plan
+  now asks Opus to write each runner prompt in direct, sentence-case language,
+  with no all-caps rules, "non-negotiable" / "protocol violation" labels, or
+  lines telling the runner to ignore other guidance. The fallback runner
+  template's "You work ONLY on what the advisor hands you / This is strict"
+  section is reworded the same way. The scope rule itself is unchanged.
+
+### Changed
+
 - **Advisor prompt wording** (`src/assets/advisor.txt`): override-style
   phrasing replaced with plain instructions. Same rules, caps and checks;
   only the wording changed.
