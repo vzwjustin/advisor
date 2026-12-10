@@ -42,8 +42,12 @@ static PROTOCOL_VIOLATION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?mi)^[ \t]*(?:SCOPE NOTE|PROTOCOL_VIOLATION)[ \t]*:[ \t]*[^\n]*")
         .expect("protocol regex")
 });
-static HANDOFF_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"##\s+Handoff\s+from\s+runner-\d+").expect("handoff regex"));
+static HANDOFF_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?m){MARKER_LEAD}##\s+Handoff\s+from\s+runner-\d+"
+    ))
+    .expect("handoff regex")
+});
 static SENDMESSAGE_TO_RUNNER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"to\s*=\s*['"]runner-(\d+)['"]"#).expect("to-runner regex"));
 static SENDMESSAGE_OPEN_RE: LazyLock<Regex> =
@@ -629,10 +633,10 @@ mod tests {
     }
 
     #[test]
-    fn handoff_inside_fence_is_not_a_rotation() {
-        let t = "## Handoff from runner-1\n```\n## Handoff from runner-2\n```\n";
+    fn handoff_in_fence_or_prose_is_not_a_rotation() {
+        let t = "## Handoff from runner-1\n```\n## Handoff from runner-2\n```\nsee ## Handoff from runner-3 above\nSendMessage(to='runner-5', message='## Handoff from runner-4')\n";
         let report = audit_transcript(t, &checkpoint());
-        assert_eq!(report.rotations, 1);
+        assert_eq!(report.rotations, 2);
     }
 
     #[test]

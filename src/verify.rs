@@ -296,18 +296,21 @@ fn parse_blocks(text: &str) -> Vec<Finding> {
     let mut active_key: Option<String> = None;
     let mut field_style: Option<&'static str> = None;
     let mut in_header_block = false;
-    // Open fence as (marker char, run length); it closes only on a bare run of
-    // the same char at least that long.
-    let mut fence: Option<(char, usize)> = None;
+    // Open fence as (marker char, run length, same-char runs at least that long
+    // still ahead); it closes only on a bare run of the same char at least that long.
+    let mut fence: Option<(char, usize, usize)> = None;
 
     let lines: Vec<&str> = text.split('\n').collect();
-    // closers_after[i][k]: longest bare fence run (k=0 backtick, k=1 tilde) on lines i..
-    let mut closers_after = vec![[0usize; 2]; lines.len() + 1];
+    // runs_after[i]: for a fence line i, how many later lines are fence runs of
+    // the same char at least as long. Lengths are capped so this stays linear.
+    const LEN_CAP: usize = 64;
+    let mut runs_after = vec![0usize; lines.len()];
+    let mut seen = [[0usize; LEN_CAP + 1]; 2];
     for i in (0..lines.len()).rev() {
-        closers_after[i] = closers_after[i + 1];
-        if let Some((c, n, true)) = fence_run(lines[i].trim()) {
-            let k = usize::from(c == '~');
-            closers_after[i][k] = closers_after[i][k].max(n);
+        if let Some((c, n, _)) = fence_run(lines[i].trim()) {
+            let (k, n) = (usize::from(c == '~'), n.min(LEN_CAP));
+            runs_after[i] = seen[k][n..].iter().sum();
+            seen[k][n] += 1;
         }
     }
 
@@ -325,17 +328,23 @@ fn parse_blocks(text: &str) -> Vec<Finding> {
         // Fence tracking for the whole file.
         if let Some((c, n, bare)) = fence_run(stripped) {
             match fence {
-                None => fence = Some((c, n)),
-                Some((oc, on)) if bare && c == oc && n >= on => fence = None,
+                None => fence = Some((c, n, runs_after[idx])),
+                Some((oc, on, ahead)) if c == oc && n.min(LEN_CAP) >= on.min(LEN_CAP) => {
+                    fence = if bare && n >= on {
+                        None
+                    } else {
+                        Some((oc, on, ahead.saturating_sub(1)))
+                    };
+                }
                 Some(_) => {}
             }
             continue;
         }
 
-        // Header auto-recovery: a column-0 header only force-closes a fence
-        // that never gets a matching closer later in the text.
-        let unterminated =
-            fence.is_some_and(|(c, n)| closers_after[idx + 1][usize::from(c == '~')] < n);
+        // Header auto-recovery: a column-0 header force-closes a fence only when
+        // it looks unterminated. Same-char runs ahead pair up as later blocks, so
+        // an even count leaves none to close this one.
+        let unterminated = fence.is_some_and(|(_, _, ahead)| ahead % 2 == 0);
 
         // H2 boundary (with fence auto-recovery).
         if line.starts_with("## ") && !line.starts_with("### ") && unterminated {
@@ -585,6 +594,14 @@ mod tests {
     #[test]
     fn unterminated_fence_still_recovers_at_real_header() {
         let t = "### Finding 1\n- **File**: `a.py:1`\n- **Severity**: LOW\n- **Description**: d\n- **Evidence**: e\n- **Fix**: f\n```\nstray\n### Finding 2\n- **File**: `b.py:2`\n- **Severity**: LOW\n- **Description**: d2\n- **Evidence**: e2\n- **Fix**: f2\n";
+        let got = parse_findings_from_text(t, None);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[1].file_path, "b.py:2");
+    }
+
+    #[test]
+    fn later_fenced_block_does_not_block_recovery_from_stray_fence() {
+        let t = "### Finding 1\n- **File**: `a.py:1`\n- **Severity**: HIGH\n- **Description**: d\n- **Evidence**: e\n- **Fix**: f\n```\nstray\n### Finding 2\n- **File**: `b.py:2`\n- **Severity**: LOW\n- **Description**: d2\n- **Evidence**:\n```rust\ncode2\n```\n- **Fix**: f2\n";
         let got = parse_findings_from_text(t, None);
         assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!(got[1].file_path, "b.py:2");
