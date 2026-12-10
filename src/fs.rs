@@ -1,9 +1,8 @@
 //! Port of path/IO helpers from `advisor/_fs.py`.
 //!
-//! This slice ports the two pure functions exercised across the codebase:
-//! [`normalize_path`] (batch/drift comparison key) and [`validate_file_types`]
-//! (reject path-traversal / absolute / NUL globs). The atomic-write and
-//! capped-read helpers are tracked in PORT_NOTES.md.
+//! Includes [`normalize_path`] (batch/drift comparison key),
+//! [`validate_file_types`] (reject path-traversal / absolute / NUL globs), and
+//! the atomic-write and capped-read helpers.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -139,7 +138,7 @@ pub fn read_text_capped(path: &std::path::Path, max_bytes: u64) -> Result<String
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ReadCappedError::NotFound)
+            return Err(ReadCappedError::NotFound);
         }
         Err(e) => return Err(ReadCappedError::Io(e)),
     };
@@ -156,9 +155,6 @@ pub fn read_text_capped(path: &std::path::Path, max_bytes: u64) -> Result<String
         .unwrap_or(s))
 }
 
-/// Atomically write `text` to `target` (temp file in the same directory, then
-/// rename). Mirrors `_fs.atomic_write_text` for the default (no symlink/mode)
-/// path; the fsync/symlink-rejection nuances are tracked in PORT_NOTES.
 static LOCK_UNAVAILABLE_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Whether an advisory-lock failure is tolerable (NFS, Windows CI temp dirs, etc.).
@@ -214,6 +210,9 @@ pub fn unlock(file: &std::fs::File) -> std::io::Result<()> {
     }
 }
 
+/// Atomically write `text` to `target` (temp file in the same directory, then
+/// rename). Refuses to write through a symlink and fsyncs the temp file
+/// before the rename.
 pub fn atomic_write_text(target: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     if target.is_symlink() {

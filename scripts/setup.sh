@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # Idempotent dev-environment bootstrap for local work and Cursor Cloud agents.
-# Replaces the legacy `uv sync --all-extras` path (Python package removed on main).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

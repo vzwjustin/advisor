@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::install::{
-    codex_cli_available, default_codex_skills_root, get_installed_skill_version, get_status,
-    update_skill_path_for, OPT_OUT_ENV,
+    OPT_OUT_ENV, codex_cli_available, default_codex_skills_root, get_installed_skill_version,
+    get_status, update_skill_path_for,
 };
 use crate::version::resolve_version;
 

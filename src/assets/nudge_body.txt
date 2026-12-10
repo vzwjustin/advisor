@@ -26,7 +26,7 @@ TeamCreate → (silent bash) → Agent spawns. NO Bash before TeamCreate.
 
 - Slash command: `/advisor [optional target dir]`
 - Package: https://github.com/vzwjustin/advisor
-- Install: `uvx --from advisor-agent advisor install` (this block + skill) · `pipx install advisor-agent`
+- Install: `cargo install --locked --git https://github.com/vzwjustin/advisor && advisor install` (binary + this block + skill)
 - `advisor pipeline <dir>` — print the full pipeline reference
 
 ## Behavioral Guidelines

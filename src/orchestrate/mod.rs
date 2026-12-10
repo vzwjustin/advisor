@@ -1,9 +1,8 @@
 //! Port of `advisor/orchestrate/` — team config + prompt/message builders.
 //!
-//! `config` is ported at the crate root (`crate::config`). This module hosts
-//! the prompt builders. So far: the finding-report schema and the verify
-//! dispatch prompt/message; the advisor/runner prompt builders (snapshot-parity
-//! gated) are tracked in PORT_NOTES.
+//! `config` lives at the crate root (`crate::config`). This module hosts the
+//! finding-report schema and the advisor, explorer, runner and verify prompt
+//! builders (snapshot-gated by `tests/snapshots/`).
 
 pub mod advisor_prompt;
 pub mod agent_specs;

@@ -2,7 +2,7 @@
 name: advisor-update
 description: >-
   Self-upgrade workflow for the advisor CLI. Mirrors GSD's /gsd-update —
-  fetches the latest version from PyPI, previews the changelog between
+  fetches the latest GitHub release, previews the changelog between
   installed and latest, asks for confirmation, then runs the upgrade and
   re-runs `advisor install` so the new SKILL.md and CLAUDE.md nudge are
   current.
@@ -21,19 +21,20 @@ __VERSION_BADGE__
 
 When invoked:
 
-1. Run `advisor update` via Bash. The CLI fetches PyPI, prints a
-   GSD-style preview of every changelog section newer than the
-   installed version, asks the user to confirm, runs the upgrade
-   (`uv tool install --reinstall` / `pipx upgrade` / `pip -U`), then
-   re-runs `advisor install` so the bundled CLAUDE.md nudge and
-   SKILL.md files are refreshed.
+1. Run `advisor update` via Bash. The CLI checks the latest GitHub
+   release, prints a GSD-style preview of every changelog section newer
+   than the installed version, asks the user to confirm, runs the upgrade
+   (`cargo install --locked --force --git https://github.com/vzwjustin/advisor --tag vX.Y.Z`;
+   a dev build reinstalls from its own checkout), then re-runs
+   `advisor install` so the bundled CLAUDE.md nudge and SKILL.md files
+   are refreshed. The upgrade needs a Rust toolchain (`cargo`).
 2. After it completes, summarize for the user in one or two lines:
    previous version → new version, and the headline change.
 
 Flags the user may pass through:
-- `-y` / `--yes` — skip the confirmation prompt (non-interactive).
-- `--no-preview` — skip the remote changelog fetch (offline / fast).
+- `--yes` — skip the confirmation prompt (non-interactive).
 - `--quiet` — suppress the trailing CTA + install banner.
+- `--json` — report current vs latest version as JSON (no upgrade).
 
 The CLI command owns the upgrade logic — your job is to invoke it and
 report the result, not to re-implement the flow.

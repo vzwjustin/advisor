@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use sha1::{Digest, Sha1};
 
 use crate::models::Finding;
@@ -200,7 +200,7 @@ fn srcroot_uri(target_dir: &Path) -> String {
 
 /// Resolve a finding path to POSIX-relative under `target_dir`. Mirrors
 /// `_resolve_relative` for the common relative-path case (absolute-path
-/// containment uses lexical resolution; see PORT_NOTES).
+/// containment uses lexical resolution).
 fn resolve_relative(path: &str, target_dir: &Path) -> Result<String, String> {
     let p = Path::new(path);
     if p.is_absolute() {
@@ -356,9 +356,98 @@ pub fn to_pretty_json(value: &Value) -> String {
     crate::jsonutil::ensure_ascii(&serde_json::to_string_pretty(value).unwrap_or_default())
 }
 
+/// Rank of a `--fail-on` / `ADVISOR_FAIL_ON` threshold; `None` for `never`
+/// (or anything unrecognized), which disables the gate.
+pub fn fail_on_rank(threshold: &str) -> Option<u8> {
+    match threshold.trim().to_ascii_lowercase().as_str() {
+        "low" => Some(1),
+        "medium" => Some(2),
+        "high" => Some(3),
+        "critical" => Some(4),
+        _ => None,
+    }
+}
+
+/// Severity rank of one SARIF result. Prefers advisor's own
+/// `properties.severity`; falls back to the SARIF `level`, which is lossy
+/// (CRITICAL and HIGH both emit `error`).
+fn gate_rank(result: &Map<String, Value>) -> u8 {
+    let advisor_severity = result
+        .get("properties")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("severity"))
+        .and_then(Value::as_str)
+        .and_then(fail_on_rank);
+    if let Some(rank) = advisor_severity {
+        return rank;
+    }
+    match result.get("level") {
+        Some(Value::String(level)) => match level.as_str() {
+            "error" => 3,
+            "warning" => 2,
+            "note" => 1,
+            _ => 0,
+        },
+        // A missing level means the SARIF default, `warning`.
+        _ => 2,
+    }
+}
+
+/// True when any result in a SARIF document meets or exceeds `gate`.
+/// Malformed shapes (non-array `runs`/`results`, non-object results) are
+/// skipped rather than treated as errors.
+pub fn sarif_gate_tripped(doc: &Value, gate: u8) -> bool {
+    doc.get("runs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|run| run.get("results").and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_object)
+        .any(|result| gate_rank(result) >= gate)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sarif_gate_thresholds_and_fallbacks() {
+        let doc = json!({"runs": [{"results": [
+            {"level": "error", "properties": {"severity": "MEDIUM"}},
+            {"level": "note"}
+        ]}]});
+        // Advisor severity (MEDIUM) wins over the SARIF level (error).
+        assert!(sarif_gate_tripped(&doc, fail_on_rank("medium").unwrap()));
+        assert!(!sarif_gate_tripped(&doc, fail_on_rank("high").unwrap()));
+        // Third-party SARIF: `error` maps to high, never critical.
+        let third_party = json!({"runs": [{"results": [{"level": "error"}]}]});
+        assert!(sarif_gate_tripped(
+            &third_party,
+            fail_on_rank("high").unwrap()
+        ));
+        assert!(!sarif_gate_tripped(
+            &third_party,
+            fail_on_rank("critical").unwrap()
+        ));
+        // Missing level defaults to warning (medium).
+        let no_level = json!({"runs": [{"results": [{}]}]});
+        assert!(sarif_gate_tripped(
+            &no_level,
+            fail_on_rank("medium").unwrap()
+        ));
+        // Hostile shapes are skipped, not fatal.
+        for bad in [
+            json!({"runs": {"results": []}}),
+            json!({"runs": [{"results": 5}]}),
+            json!({"runs": [{"results": ["x", {"properties": 1, "level": 7}]}]}),
+            json!([1, 2]),
+        ] {
+            assert!(!sarif_gate_tripped(&bad, fail_on_rank("critical").unwrap()));
+        }
+        assert_eq!(fail_on_rank("never"), None);
+        assert_eq!(fail_on_rank(" HIGH "), Some(3));
+    }
 
     // Reference values captured from the Python implementation.
     #[test]

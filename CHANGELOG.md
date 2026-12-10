@@ -23,6 +23,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Model-ID validation** accepts `claude-mythos-*` IDs.
 - **Dependencies**: `ureq` 2 → 3, `sha1` 0.10 → 0.11, lockfile refreshed to the
   latest semver-compatible releases.
+- **Rust edition 2024** (MSRV 1.85). `once_cell` replaced by `std::sync::LazyLock`.
+- **`advisor update`** now checks GitHub releases (was PyPI) and upgrades with
+  `cargo install --git https://github.com/vzwjustin/advisor --tag vX.Y.Z`, or
+  `cargo install --path <repo>` when running a dev build from a checkout. The
+  update-check cache also reads GitHub releases.
+- **Skills**: bundled `SKILL.md`, the update skill, the CLAUDE.md nudge and the
+  Codex runner prompt now give Rust/cargo install and fallback commands and
+  real CLI flags instead of Python/uv ones.
+- **Docs**: README, CLAUDE.md, AGENTS.md, CONTRIBUTING.md, SECURITY.md,
+  `docs/architecture.md`, `docs/prompts.md` and the PR/issue templates now
+  describe the Rust code. SECURITY.md no longer claims Python-only file
+  protections (O_NOFOLLOW, `$HOME` containment, fixed 0o644 mode).
+
+### Added
+
+- **`advisor sarif-gate [FILE] [--fail-on LEVEL]`**: Rust port of
+  `scripts/sarif_gate.py`. Fails CI (exit 4) when a SARIF result meets the
+  threshold, or exit 2 when the file is unreadable. Also reads `ADVISOR_FAIL_ON`.
+
+### Fixed
+
+- **`advisor update`** no longer runs `cargo install advisor-rs` (the crate is
+  not on crates.io, so this always failed). It also no longer runs
+  `cargo install --path .` in any directory that happens to hold a Cargo.toml.
+
+### Removed
+
+- **Python leftovers**: `scripts/sarif_gate.py`, `scripts/parity_check.sh`,
+  `.pre-commit-config.yaml`, the pip Dependabot entry, Python `.gitignore`
+  rules, and the finished port docs (`PORT_NOTES.md`, `RUST_PORT_PLAN.md`,
+  `.kiro/`, `docs/codebase_review.md`).
 
 ## [0.8.7] - 2026-06-14
 

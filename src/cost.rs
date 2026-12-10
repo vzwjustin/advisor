@@ -1,9 +1,8 @@
 //! Port of the pricing model constants and family resolution from
 //! `advisor/cost.py`.
 //!
-//! This slice ports the pricing table, token-overhead constants, and
-//! [`family_of`]. The full `estimate_cost` / `load_pricing` / `format_estimate`
-//! pipeline is tracked in PORT_NOTES.md.
+//! Holds the pricing table, token-overhead constants, [`family_of`], and the
+//! [`estimate_cost`] / [`load_pricing`] / [`format_estimate`] pipeline.
 
 /// Default pricing in **cents per million tokens**: `(input, output)` per
 /// family. Mirrors `DEFAULT_PRICING_CENTS_PER_MTOK`.
@@ -317,11 +316,7 @@ fn group_thousands(n: i64) -> String {
         }
         out.push(*b as char);
     }
-    if n < 0 {
-        format!("-{out}")
-    } else {
-        out
-    }
+    if n < 0 { format!("-{out}") } else { out }
 }
 
 /// Human-readable summary. Mirrors `format_estimate`.

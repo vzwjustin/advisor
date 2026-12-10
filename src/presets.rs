@@ -191,7 +191,15 @@ fn all_presets() -> Vec<RulePack> {
             min_priority: 3,
             extra_keywords_by_tier: vec![
                 (5, vec!["csrf", "session", "login_required", "jwt", "oauth"]),
-                (4, vec!["request.form", "request.json", "deserialize", "pickle.loads"]),
+                (
+                    4,
+                    vec![
+                        "request.form",
+                        "request.json",
+                        "deserialize",
+                        "pickle.loads",
+                    ],
+                ),
             ],
             test_command: Some("pytest -q"),
             notes: vec!["pairs well with `--since origin/main` for PR reviews"],
@@ -213,7 +221,10 @@ fn all_presets() -> Vec<RulePack> {
             file_types: "*.js,*.ts",
             min_priority: 3,
             extra_keywords_by_tier: vec![
-                (5, vec!["jsonwebtoken", "bcrypt", "session", "cookie-parser"]),
+                (
+                    5,
+                    vec!["jsonwebtoken", "bcrypt", "session", "cookie-parser"],
+                ),
                 (4, vec!["body-parser", "req.body", "eval", "new Function"]),
             ],
             test_command: Some("npm test"),
@@ -227,7 +238,12 @@ fn all_presets() -> Vec<RulePack> {
             min_priority: 3,
             extra_keywords_by_tier: vec![(
                 4,
-                vec!["dangerouslySetInnerHTML", "innerHTML", "href={", "localStorage"],
+                vec![
+                    "dangerouslySetInnerHTML",
+                    "innerHTML",
+                    "href={",
+                    "localStorage",
+                ],
             )],
             test_command: Some("npm test"),
             notes: vec![],

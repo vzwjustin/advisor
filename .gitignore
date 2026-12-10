@@ -1,15 +1,5 @@
-.venv/
-.pytest_cache/
 .vexp/
-__pycache__/
-*.pyc
 .DS_Store
-*.egg-info/
-dist/
-build/
-.coverage
 .advisor/
 .claude/
-
-# Rust port (advisor-rs)
 /target/

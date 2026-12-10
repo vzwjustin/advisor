@@ -4,9 +4,9 @@
 
 use std::io::{IsTerminal, Read};
 
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
 use crate::presets::get_preset;
 
@@ -33,14 +33,14 @@ pub const DEFAULT_EXPLORER_FILE_READ_CEILING: i64 = 40;
 
 // Long-form model id matcher: API ids, Cursor
 // thinking suffixes, and `claude-fable-N` / `claude-mythos-N`.
-static LONG_FORM_MODEL_RE: Lazy<Regex> = Lazy::new(|| {
+static LONG_FORM_MODEL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^(?:Codex|claude)-(?:fable|mythos|opus|sonnet|haiku)-\d+(?:[.-]\d+){0,3}(?:-\d{8})?(?:-(?:thinking-(?:high|medium|low|xhigh)(?:-fast)?|fast))?$",
     )
     .expect("model-id regex is a valid compile-time constant")
 });
 
-static MID_FORM_MODEL_RE: Lazy<Regex> = Lazy::new(|| {
+static MID_FORM_MODEL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(opus|sonnet|haiku)-(\d+(?:[.-]\d+)*)$")
         .expect("mid-form model regex is a valid compile-time constant")
 });
@@ -585,7 +585,15 @@ mod tests {
             "ADVISOR_EXPLORER_OUTPUT_CHAR_CEILING",
             "ADVISOR_EXPLORER_FILE_READ_CEILING",
         ] {
-            std::env::remove_var(k);
+            // Only mutate the environment when the developer's shell actually
+            // exports the var, so a normal (multi-threaded) test run never
+            // touches it.
+            if std::env::var_os(k).is_some() {
+                // SAFETY: reached only when an ADVISOR_* var is exported; other
+                // tests may read env concurrently, so run with
+                // `--test-threads=1` in that case.
+                unsafe { std::env::remove_var(k) };
+            }
         }
 
         let golden: serde_json::Value =

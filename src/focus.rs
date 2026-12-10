@@ -160,7 +160,7 @@ pub fn create_focus_batches(
             other => {
                 return Err(format!(
                     "FocusBatch.complexity must be 'low', 'medium', or 'high'; got {other:?}"
-                ))
+                ));
             }
         })
     };

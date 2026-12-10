@@ -6,15 +6,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::LazyLock;
 
 const GIT_TIMEOUT_SECS: u64 = 30;
 const GIT_MAX_STDOUT_BYTES: usize = 50 * 1024 * 1024;
 const GIT_MAX_STDERR_BYTES: usize = 1024 * 1024;
 
-static REF_ALLOWED: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^[A-Za-z0-9_./~^@{}\-]+$").expect("ref-allowed regex"));
+static REF_ALLOWED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_./~^@{}\-]+$").expect("ref-allowed regex"));
 
 /// Run `git <args>` in `cwd`, returning non-empty stdout lines. Mirrors `_run_git`.
 fn run_git(cwd: &Path, args: &[&str]) -> Result<Vec<String>, String> {

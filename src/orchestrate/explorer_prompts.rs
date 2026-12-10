@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::config::{TeamConfig, POOL_SIZE_CEILING};
+use crate::config::{POOL_SIZE_CEILING, TeamConfig};
 use crate::fence::sanitize_inline;
 
 use super::agent_types::EXPLORER_SUBAGENT_TYPE;

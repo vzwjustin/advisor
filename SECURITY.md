@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Please report suspected security issues privately — **do not** file a public
-issue. Email the maintainer listed in `pyproject.toml`, or use GitHub's
+issue. Use GitHub's
 [private vulnerability reporting](https://github.com/vzwjustin/advisor/security/advisories/new).
 
 Expect an acknowledgement within 72 hours and a fix or mitigation plan
@@ -28,31 +28,28 @@ the previous minor will also be patched for 6 months.
   `~/.claude/skills/advisor/SKILL.md`
 - **Reads** files under a user-supplied target directory (for ranking)
 - **Builds prompt strings** fed into Claude Code's Agent/SendMessage tools
-- **Makes no network calls** — zero external APIs, zero telemetry
+- **Makes one kind of network call:** a version check against the GitHub
+  releases API (cached for 24 hours), plus the `CHANGELOG.md` fetch during
+  `advisor update`. No telemetry, no other external APIs.
 
 There is no server component. The security surface is therefore:
 
 ### Files we write
 
-Both paths are written via `advisor.install._atomic_write_text`, which:
+Both paths are written via `atomic_write` in `src/install.rs`, which:
 
-1. **Rejects symlink targets outright.** `os.replace` does not follow the
+1. **Rejects symlink targets outright.** A rename does not follow the
    final path component, but a pre-read of a symlinked `CLAUDE.md` could
    have fed us the attacker's content and allowed us to "update" it in
    place. Easier defense: refuse.
-2. **Opens the parent directory with `O_NOFOLLOW | O_DIRECTORY`**
-   (Unix only) so a swap-dir race between `parent.mkdir()` and the
-   temp-file creation fails loudly.
-3. **Uses `tempfile.mkstemp` in the same directory + `os.replace`** for
-   atomic, crash-safe writes.
-4. **Enforces `$HOME` containment** when no explicit path is supplied —
-   refuses to write outside `Path.home().resolve()`.
-5. **Sets mode `0o644`** explicitly (not `tempfile`'s default `0o600`) so
-   the user's editor/tools can read it.
+2. **Writes a temp file in the same directory, then renames it** over the
+   target, so a reader never sees a partial file.
 
-These together block the common shared-host attack: a writable
-`~/.claude` containing a symlink to a sensitive file elsewhere (`.bashrc`,
-`id_rsa`, etc.) cannot be used to redirect our write.
+Files are created with the process umask (typically `0644`).
+
+This blocks the common shared-host attack: a writable `~/.claude` whose
+`CLAUDE.md` or `SKILL.md` is a symlink to a sensitive file elsewhere
+(`.bashrc`, `id_rsa`, etc.) cannot be used to redirect our write.
 
 ### Prompt injection
 
@@ -70,18 +67,19 @@ any future free-form input field.
 
 ### File-system scanning
 
-`advisor plan` and `advisor pipeline` use `Path.rglob()` within a
-user-supplied target. Symlink loops and permission errors are caught via
-`_safe_rglob` (`advisor/__main__.py`); a malicious project cannot crash
-or hang the scanner via the FS layout.
+`advisor plan` and `advisor pipeline` walk a user-supplied target with
+their own recursive walker (`discover` in `src/main.rs`). It never follows
+symlinks and skips unreadable directories, so a malicious project cannot
+crash or hang the scanner via the FS layout.
 
-The `.advisorignore` feature (fnmatch + `PurePath.full_match` for `**`)
-operates purely on path strings. It cannot execute code.
+The `.advisorignore` feature uses advisor's own glob engine (`**`
+supported, at most 8 quantifiers per pattern as a ReDoS guard). It operates
+purely on path strings and cannot execute code.
 
 ### No code execution on behalf of scanned files
 
 advisor never imports, loads, or runs files from the target directory. It
-reads the first `CONTENT_SCAN_LIMIT` (2000) bytes of each candidate file
+reads the first `CONTENT_SCAN_LIMIT` (1024) bytes of each candidate file
 as plain text to score priority keywords, nothing more.
 
 ### Suppressions (0.5+)
@@ -89,19 +87,21 @@ as plain text to score priority keywords, nothing more.
 `.advisor/suppressions.jsonl` is plain JSON Lines — **no YAML**, no
 runtime dependencies, no code execution on load. The loader:
 
-- Parses each line with `json.loads` and raises a `ValueError` on
-  malformed input rather than falling back to a lenient mode.
+- Parses each line as strict JSON and fails with an error on malformed
+  input rather than falling back to a lenient mode.
 - Enforces that entries matching findings above MEDIUM severity carry
   both a `reason` and a future `until` date — suppress-and-forget is
   rejected at load time.
 - Warns (but does not silently re-activate) when `until` has passed.
 - Accepts only two scope selectors — `file` (exact path) and
-  `file_glob` (fnmatch + `**`) — that operate on path strings; no
-  fnmatch pattern can trigger a filesystem read or execution.
+  `file_glob` (glob + `**`) — that operate on path strings; no
+  glob pattern can trigger a filesystem read or execution.
 
 Baselines (`.advisor/baseline.jsonl`) apply the same JSON-only posture.
 
 ## Hardening history
+
+Entries before 0.8 describe the earlier Python implementation.
 
 - **0.5.0** — SARIF paths outside `target_dir` rejected with
   `ValueError` (no attacker-path leak into Code Scanning artifacts);

@@ -4,10 +4,10 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::fs::{normalize_path, read_text_capped, MAX_ADVISOR_FILE_BYTES};
+use crate::Finding;
+use crate::fs::{MAX_ADVISOR_FILE_BYTES, normalize_path, read_text_capped};
 use crate::rank::{fnmatch_match, try_double_star_regex};
 use crate::sarif::synthesize_rule_id;
-use crate::Finding;
 
 /// advisor's suppressions schema version.
 pub const SCHEMA_VERSION: &str = "1.0";
@@ -185,7 +185,7 @@ pub fn load_suppressions(path: &Path) -> Result<Vec<Suppression>, String> {
                     "{}:{}: invalid JSON — {err}",
                     path.display(),
                     line_no
-                ))
+                ));
             }
         };
         let Some(map) = obj.as_object() else { continue };
@@ -434,7 +434,12 @@ mod tests {
             run("{\"file\": \"x.py\", \"reason\": \"r\"}\n"),
             g["err_missing_rule"].as_str().unwrap()
         );
-        assert_eq!(run("{\"rule_id\":\"advisor/low/a\",\"file\":\"x.py\",\"file_glob\":\"y/**\",\"reason\":\"r\"}\n"), g["err_both"].as_str().unwrap());
+        assert_eq!(
+            run(
+                "{\"rule_id\":\"advisor/low/a\",\"file\":\"x.py\",\"file_glob\":\"y/**\",\"reason\":\"r\"}\n"
+            ),
+            g["err_both"].as_str().unwrap()
+        );
         assert_eq!(
             run("{\"rule_id\":\"advisor/low/a\",\"reason\":\"r\"}\n"),
             g["err_no_target"].as_str().unwrap()

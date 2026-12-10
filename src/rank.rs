@@ -843,11 +843,7 @@ fn relative_to_base_for_ignore(file_path: &str, base: &Path) -> Option<String> {
     let path = Path::new(file_path);
     let rel = path.strip_prefix(base).ok()?;
     let rel = rel.to_string_lossy().replace('\\', "/");
-    if rel.is_empty() {
-        None
-    } else {
-        Some(rel)
-    }
+    if rel.is_empty() { None } else { Some(rel) }
 }
 
 /// Format ranked files into a prompt-ready priority list. Mirrors `rank_to_prompt`.

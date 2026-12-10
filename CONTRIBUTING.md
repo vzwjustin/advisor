@@ -27,33 +27,32 @@ make format          # cargo fmt
 make lint            # cargo clippy
 ```
 
-CI runs `cargo test --locked`, `cargo fmt --check`, and `cargo clippy` on
-Linux, macOS, and Windows (`.github/workflows/ci.yml`).
+GitHub Actions workflows are currently removed (restore them from git
+history to re-enable), so `make check` locally is the gate.
 
 ## Project layout
 
 See [`docs/architecture.md`](docs/architecture.md) for the module
 dependency graph and runtime flow.
 
-- `advisor/` — source
-  - `__main__.py` — CLI entry point
-  - `rank.py` / `focus.py` / `verify.py` — core logic (pure functions)
-  - `install.py` — `~/.claude/CLAUDE.md` + `~/.claude/skills/advisor/SKILL.md` IO
+- `src/` — source
+  - `main.rs` — CLI entry point (clap)
+  - `rank.rs` / `focus.rs` / `verify.rs` — core logic (pure functions)
+  - `install.rs` — `~/.claude/CLAUDE.md` + `~/.claude/skills/advisor/SKILL.md` IO
   - `orchestrate/` — prompt builders + dispatch helpers
-    - `_prompts/advisor.txt` — the Opus advisor prompt body (edit this as
-      prose, NOT as a Python string)
-  - `_style.py` — ANSI color helpers (opt out via `NO_COLOR=1`)
-- `tests/` — `pytest` suite, one `test_<module>.py` per source module
+  - `assets/advisor.txt` — the Opus advisor prompt body (edit this as
+    prose, NOT as a Rust string)
+  - `style.rs` — ANSI color helpers (opt out via `NO_COLOR=1`)
+- Unit tests live next to the code in `#[cfg(test)] mod tests` blocks
+- `tests/parity/`, `tests/snapshots/` — golden files the unit tests compare against
 - `docs/` — `architecture.md`, `prompts.md` (contributor reference only)
 
 ## Writing code
 
 ### Style
-- All source must pass `ruff check` and `ruff format --check`.
-- All source must pass `mypy --strict` (see `pyproject.toml`). New
-  modules should have full type annotations; no bare `Any`.
-- Dataclasses are **frozen** with `slots=True` unless there's a specific
-  reason otherwise.
+- All source must pass `cargo fmt --check` (edition 2024 style).
+- All source must pass `cargo clippy --all-targets -- -D warnings`.
+- No `unsafe` without a `// SAFETY:` comment explaining why it holds.
 - Prompt builders are pure strings-in / strings-out — no I/O.
 
 ### Commits
@@ -62,14 +61,16 @@ dependency graph and runtime flow.
 
 ### Tests
 - Every new feature needs a test. Every bug fix needs a regression test.
-- `pytest.raises(...)` over `try/except/assert False`.
-- Hypothesis fuzz tests for anything parsing free-form text (see
-  `tests/test_verify.py` for the pattern).
+- Assert on the `Err` value (`assert!(matches!(r, Err(..)))`) rather than
+  `unwrap()`-ing and expecting a panic.
+- Golden files change only on purpose: regenerate them with
+  `ADVISOR_UPDATE_SNAPSHOTS=1 cargo test <writer> -- --ignored` (see
+  `CLAUDE.md`) and review the diff.
 
 ## Modifying prompts
 
 The Opus advisor's system prompt lives in
-`advisor/orchestrate/_prompts/advisor.txt`. **Before editing**:
+`src/assets/advisor.txt`. **Before editing**:
 
 1. Read [`docs/prompts.md`](docs/prompts.md) — it explains *why* the
    prompt looks the way it does (fenced user goal, pre-finding grep
@@ -92,13 +93,12 @@ not file a public issue.
 
 1. Update `CHANGELOG.md` — move entries under `## [Unreleased]` to a new
    `## [X.Y.Z] - YYYY-MM-DD` section.
-2. Bump `version` in `pyproject.toml`.
+2. Bump `version` in `Cargo.toml`, then run `make release-check`.
 3. Commit, tag, push:
    ```bash
    git commit -am "Release X.Y.Z"
    git tag vX.Y.Z
    git push origin main --tags
    ```
-4. The `release.yml` workflow verifies tag-vs-pyproject agreement, runs
-   tests, builds sdist + wheel, and publishes to PyPI via Trusted
-   Publishing (no secrets). Watch the run under the Actions tab.
+4. Users install the tag with
+   `cargo install --locked --git https://github.com/vzwjustin/advisor --tag vX.Y.Z`.

@@ -3,18 +3,21 @@
 ## Environment & Commands
 
 ### Running tests
-`uv run pytest` fails with "Failed to spawn: pytest" unless dev extras are installed.
-Always use: `uv sync --extra dev && uv run pytest -x -q`
+The repo is Rust-only (no Python package on `main`). Run everything with:
+`make check` (clippy + fmt + `cargo test`), or just `cargo test --locked`.
 
-After editing `advisor/orchestrate/_prompts/advisor.txt` or any prompt builder, regenerate snapshots:
-`ADVISOR_UPDATE_SNAPSHOTS=1 uv run pytest tests/test_prompt_snapshots.py`
+After editing `src/assets/advisor.txt` or any prompt builder, regenerate snapshots:
+`ADVISOR_UPDATE_SNAPSHOTS=1 cargo test write_advisor_prompt_snapshots -- --ignored`
+
+After editing `src/assets/skill_asset_skill_md.txt`, regenerate the skill golden:
+`ADVISOR_UPDATE_SNAPSHOTS=1 cargo test write_skill_strings -- --ignored`
 
 ### Local install (two-step)
 ```bash
-uv tool install --reinstall --from /Users/justinadams/Downloads/advisor advisor-agent
+cargo install --locked --force --path /Users/justinadams/Downloads/advisor
 advisor install   # refreshes SKILL.md + CLAUDE.md nudge
 ```
-Registry install (post-PyPI publish): `UV_NO_CACHE=1 uv tool install --force advisor-agent`
+Install from GitHub without cloning: `cargo install --locked --force --git https://github.com/vzwjustin/advisor`
 
 ### Git workflow
 Uncommitted changes block rebase/merge every time — always stash first:
@@ -26,12 +29,11 @@ Uncommitted changes block rebase/merge every time — always stash first:
 - `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` must be set in env for TeamCreate/TeamDelete/SendMessage
 
 ### Large files (>800 LOC → 3-fix cap in advisor pipeline)
-- `advisor/__main__.py` ~3400–3600 LOC
-- `advisor/rank.py` ~1186 LOC
-- `advisor/install.py` ~890 LOC
-- `advisor/orchestrate/runner_prompts.py` ~813 LOC
+- `src/main.rs` ~3500 LOC
+- `src/rank.rs` ~1500 LOC
+- `src/install.rs` ~1100 LOC
 
-### Rust port
+### Cargo gotchas
 `cargo test` accepts only one test-name pattern; `cargo test foo bar` errors — use single name or no filter.
 
 
@@ -144,19 +146,19 @@ TeamDelete()
 9. **Shutdown individually, not broadcast.**
 10. **Fence untrusted data** in Opus prompts (code blocks).
 
-## Python API
+## Rust API
 
-```python
-from advisor import (
-    default_team_config,       # TeamConfig with advisor_model/runner_model
-    build_advisor_agent,       # Opus agent spec
-    build_advisor_prompt,      # Opus prompt (interleaved thinking + full loop)
-    build_runner_pool_agents,  # Sonnet pool agent specs (fallback path)
-    build_runner_pool_prompt,  # generic runner prompt (fallback only — live pipeline uses Opus's per-runner prompts)
-    build_runner_dispatch_messages,  # SendMessage specs per batch
-    build_verify_message,      # SendMessage to resume advisor for verification
-    render_pipeline,           # Print pipeline reference
-)
+```rust
+use advisor::default_team_config;          // TeamConfig with advisor_model/runner_model
+use advisor::orchestrate::{
+    build_advisor_agent,            // Opus agent spec
+    build_advisor_prompt,           // Opus prompt (interleaved thinking + full loop)
+    build_runner_pool_agents,       // Sonnet pool agent specs (fallback path)
+    build_runner_pool_prompt,       // generic runner prompt (fallback only — live pipeline uses Opus's per-runner prompts)
+    build_runner_dispatch_messages, // SendMessage specs per batch
+    build_verify_message,           // SendMessage to resume advisor for verification
+    render_pipeline,                // Print pipeline reference
+};
 ```
 
 ## Activation
@@ -167,10 +169,10 @@ Invoke via `/advisor` slash command. Full protocol details in
 ## Setup
 
 ```bash
-uvx --from advisor-agent advisor install  # install from PyPI
-uv sync                   # sync dependencies (dev)
-uv run pytest             # run tests
-python -m advisor         # run locally
+bash scripts/setup.sh         # install stable toolchain + cargo build --locked
+cargo test --locked           # run tests
+cargo run -- <subcommand>     # run locally (e.g. version, plan, ui)
+cargo install --locked --path . && advisor install   # install + wire SKILL.md
 ```
 
 ## Behavioral Guidelines

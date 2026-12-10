@@ -4,8 +4,7 @@
 
 ### Environment install
 
-The repo on `main` is **Rust-only** (`advisor-rs` / `Cargo.toml`). There is no
-`pyproject.toml`. Use:
+The repo is **Rust-only** (`advisor-rs` / `Cargo.toml`). Use:
 
 ```bash
 bash scripts/setup.sh
@@ -28,7 +27,7 @@ agent starts. The script is idempotent (safe to re-run).
 
 ### Gotchas
 
-- **No Python package on `main`**: `tests/*.py` and `uv sync` are legacy; CI uses `cargo test --locked`.
+- **Rust only**: there is no Python package or tooling; use `cargo test --locked`.
 - **Zero runtime deps** for the binary — only the Rust toolchain is required to build.
 - `Makefile` targets wrap `cargo` (see `make help` via targets in the Makefile).
 - The `claude` and `codex` CLIs are not needed for development/testing — only for the live pipeline.

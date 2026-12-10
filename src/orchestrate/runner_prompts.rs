@@ -1,8 +1,6 @@
-//! Port of `advisor/orchestrate/runner_prompts.py` (incremental).
-//!
-//! So far: the legacy per-batch [`build_runner_prompt`] and its helpers. The
-//! pool-spawn prompt, dispatch/fix/handoff message builders, and agent specs
-//! are tracked in PORT_NOTES (each snapshot-gated).
+//! Runner (coder) prompts and messages: the pool-spawn prompt, the legacy
+//! per-batch [`build_runner_prompt`], and the dispatch / fix-assignment /
+//! handoff message builders.
 
 use std::collections::HashMap;
 

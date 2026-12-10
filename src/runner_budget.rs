@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
 use crate::fs::normalize_path;
 
@@ -13,7 +13,7 @@ pub const ROTATE_FRACTION: f64 = 0.80;
 
 pub const SCOPE_STAGES: &[&str] = &["reading", "hypothesizing", "confirming", "fixing", "done"];
 
-static SCOPE_RE: Lazy<Regex> = Lazy::new(|| {
+static SCOPE_RE: LazyLock<Regex> = LazyLock::new(|| {
     // Mirrors Python: ^\s*SCOPE\s*:\s*(?P<file>\S[^\n]*?)\s+[·|\-]\s+(?P<stage>\w+)\s*$
     // Regex crate uses (?m) for multiline; no (?i) needed — \w matches ASCII word chars
     Regex::new(r"(?mi)^\s*SCOPE\s*:\s*(\S[^\n]*?)\s+[·|\-]\s+(\w+)\s*$").unwrap()

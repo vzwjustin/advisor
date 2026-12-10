@@ -4,18 +4,18 @@
 
 use std::path::{Path, PathBuf};
 
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::Value;
+use std::sync::LazyLock;
 
-use crate::fs::{read_text_capped, ReadCappedError, MAX_ADVISOR_FILE_BYTES};
+use crate::fs::{MAX_ADVISOR_FILE_BYTES, ReadCappedError, read_text_capped};
 
 pub const CHECKPOINT_SCHEMA_VERSION: &str = "1.0";
 const CHECKPOINT_PREFIX: &str = "run-";
 const CHECKPOINT_SUFFIX: &str = ".json";
 
-static RUN_ID_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$").expect("run-id regex"));
+static RUN_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$").expect("run-id regex"));
 
 /// A persisted snapshot of a planned advisor run. Mirrors `Checkpoint`.
 #[derive(Debug, Clone)]
@@ -81,7 +81,7 @@ pub fn load_checkpoint(target: &Path, run_id: &str) -> Result<Checkpoint, String
     let text = match read_text_capped(&path, MAX_ADVISOR_FILE_BYTES) {
         Ok(t) => t,
         Err(ReadCappedError::NotFound) => {
-            return Err(format!("no checkpoint at {}", path.display()))
+            return Err(format!("no checkpoint at {}", path.display()));
         }
         Err(e) => return Err(format!("could not read checkpoint {}: {e}", path.display())),
     };
@@ -103,7 +103,7 @@ pub fn load_checkpoint(target: &Path, run_id: &str) -> Result<Checkpoint, String
                 "checkpoint {}: 'tasks' must be a JSON array, got {}",
                 path.display(),
                 json_type(&other)
-            ))
+            ));
         }
     };
     let batches_arr = match raw_batches {
@@ -113,7 +113,7 @@ pub fn load_checkpoint(target: &Path, run_id: &str) -> Result<Checkpoint, String
                 "checkpoint {}: 'batches' must be a JSON array, got {}",
                 path.display(),
                 json_type(&other)
-            ))
+            ));
         }
     };
     // Keep only dict batch entries (mirror the skip-non-dict behavior).

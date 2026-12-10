@@ -4,11 +4,11 @@
 
 ```
 ┌─────────────────┐
-│   __main__.py   │  ← CLI entry point (argparse, subcommands, stdin piping)
+│     main.rs     │  ← CLI entry point (clap, subcommands, stdin piping)
 │  (advisor CLI)  │
 └────────┬────────┘
          │
-         │ imports
+         │ uses
          ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │                         Top-level modules                       │
@@ -24,56 +24,56 @@
 │                           │                                     │
 │                           ▼                                     │
 │                  ┌──────────────────┐                           │
-│                  │   _style.py      │                           │
-│                  │ ANSI, markdown   │                           │
-│                  │ colorizer        │                           │
+│                  │   style.rs       │                           │
+│                  │ ANSI stripping,  │                           │
+│                  │ pipe safety      │                           │
 │                  └──────────────────┘                           │
 └─────────────────────────────────────────────────────────────────┘
          │
-         │ also imports
+         │ also uses
          ▼
 ┌──────────────────────────────────────────────────────────────────┐
-│                     advisor.orchestrate package                  │
+│                     orchestrate/ module                          │
 │                                                                  │
 │  ┌────────────┐  ┌──────────────────┐  ┌──────────────────┐      │
-│  │ config.py  │  │ advisor_prompt.py│  │ runner_prompts.py│      │
+│  │ config.rs  │  │ advisor_prompt.rs│  │ runner_prompts.rs│      │
 │  │            │  │                  │  │                  │      │
 │  │ TeamConfig │  │ Opus system      │  │ Sonnet runner    │      │
-│  │ dataclass  │  │ prompt builder   │  │ pool + dispatch  │      │
+│  │ struct     │  │ prompt builder   │  │ pool + dispatch  │      │
 │  └─────┬──────┘  └─────────┬────────┘  └────────┬─────────┘      │
 │        │                   │                    │                │
 │        │         uses      │         uses       │                │
 │        │                   ▼                    │                │
 │        │       ┌─────────────────────┐          │                │
-│        │       │ _prompts/advisor.txt│          │                │
+│        │       │ assets/advisor.txt  │          │                │
 │        │       │ (prompt body res.)  │          │                │
 │        │       └─────────────────────┘          │                │
 │        │                                        │                │
 │        └──────────────┬─────────────────────────┘                │
 │                       ▼                                          │
 │              ┌──────────────────────┐                            │
-│              │ verify_dispatch.py   │                            │
-│              │ pipeline.py          │                            │
+│              │ verify_dispatch.rs   │                            │
+│              │ pipeline.rs          │                            │
 │              └──────────────────────┘                            │
 └──────────────────────────────────────────────────────────────────┘
 
          ┌──────────────────┐
-         │ skill_asset.py   │  ← bundled SKILL.md constant
+         │ skill_asset.rs   │  ← bundled SKILL.md constant
          └──────────────────┘
 
 ┌──────────────────────────────────────────────────────────────────┐
 │                 core feature-pack modules                        │
 │                                                                  │
 │  ┌──────────┐  ┌──────────┐  ┌──────────────┐  ┌──────────────┐  │
-│  │ sarif.py │  │presets.py│  │ baseline.py  │  │suppressions  │  │
-│  │          │  │          │  │              │  │     .py      │  │
+│  │ sarif.rs │  │presets.rs│  │ baseline.rs  │  │suppressions  │  │
+│  │          │  │          │  │              │  │     .rs      │  │
 │  │ SARIF    │  │ RulePack │  │ snapshot /   │  │ per-rule     │  │
 │  │ 2.1.0    │  │ catalog  │  │ diff         │  │ drops + TTL  │  │
 │  └────┬─────┘  └────┬─────┘  └──────┬───────┘  └──────┬───────┘  │
 │       │             │               │                 │          │
 │       ▼             ▼               ▼                 ▼          │
 │              ┌──────────────────────────────┐                    │
-│              │       pr_comment.py          │                    │
+│              │       pr_comment.rs          │                    │
 │              │  GFM summary for PR body     │                    │
 │              └──────────────────────────────┘                    │
 └──────────────────────────────────────────────────────────────────┘
@@ -90,26 +90,26 @@ Claude Code (Opus)
      │
      ├── 3. Bash: advisor plan <dir>    ← writes plan to stdout, SARIF to --sarif
      │        │
-     │        └─→ advisor.__main__.cmd_plan
+     │        └─→ main.rs: cmd_plan
      │               │
-     │               ├─→ rank._score_file × N        (priority scores)
-     │               ├─→ focus.create_focus_batches  (batches of files)
-     │               └─→ focus.format_batch_plan     (human-readable)
+     │               ├─→ rank::score_file × N        (priority scores)
+     │               ├─→ focus::create_focus_batches (batches of files)
+     │               └─→ focus::format_batch_plan    (human-readable)
      │
      ├── 4. Agent(advisor)         ← spawn Opus advisor
      │        │
-     │        └─→ orchestrate.build_advisor_prompt(config)
+     │        └─→ orchestrate::build_advisor_prompt(config)
      │               │
-     │               └─→ loads _prompts/advisor.txt and fills TeamConfig vars
+     │               └─→ fills the embedded assets/advisor.txt with TeamConfig vars
      │
      ├── 5. Advisor does its own Glob/Grep/Read exploration
      │
      ├── 6. Advisor dispatches runners (SendMessage):
-     │        orchestrate.build_runner_dispatch_messages
+     │        orchestrate::build_runner_dispatch_messages
      │
      ├── 7. Runners work, ping progress, send findings
      │
-     ├── 8. Advisor verifies findings (orchestrate.verify_dispatch)
+     ├── 8. Advisor verifies findings (orchestrate::verify_dispatch)
      │
      └── 9. TeamDelete on shutdown
 ```
@@ -118,31 +118,33 @@ Claude Code (Opus)
 
 | Object         | Defined in                       | Purpose                              |
 |----------------|----------------------------------|--------------------------------------|
-| `TeamConfig`   | `orchestrate/config.py`          | immutable config for a single run    |
-| `FocusTask`    | `focus.py`                       | one file + priority + reasons        |
-| `FocusBatch`   | `focus.py`                       | group of FocusTasks for one runner   |
-| `Finding`      | `verify.py`                      | parsed runner output row             |
-| `InstallResult`| `install.py`                     | nudge/skill write outcome + error    |
-| `InstallAction`| `install.py` (StrEnum)           | installed / updated / unchanged / …  |
-| `Status`       | `install.py`                     | advisor install health snapshot      |
+| `TeamConfig`   | `config.rs`                      | immutable config for a single run    |
+| `FocusTask`    | `focus.rs`                       | one file + priority + reasons        |
+| `FocusBatch`   | `focus.rs`                       | group of FocusTasks for one runner   |
+| `Finding`      | `models.rs`                      | parsed runner output row             |
+| `InstallResult`| `install.rs`                     | nudge/skill write outcome + error    |
+| `InstallAction`| `install.rs` (enum)              | installed / updated / unchanged / …  |
+| `Status`       | `install.rs`                     | advisor install health snapshot      |
 
-All are `@dataclass(frozen=True, slots=True)` for immutability and memory
-footprint. Instances are deep-hashable, safe to cache, and safe to pass
-across subprocess boundaries (JSON-serializable via `dataclasses.asdict`).
+All are plain Rust structs and enums. `Finding` derives `serde` traits
+because it crosses JSON boundaries (history, baselines, SARIF input).
 
 ## Design invariants
 
 1. **No external API calls.** Everything runs inside Claude Code's own
-   agent infrastructure. The `advisor` Python package is a prompt builder
-   and plan formatter — it never hits the network.
+   agent infrastructure. The `advisor` crate is a prompt builder and plan
+   formatter; its only network call is the release version check (see
+   `SECURITY.md`).
 2. **Idempotent install.** `advisor install` can run repeatedly and always
    converges to the same `CLAUDE.md` and `SKILL.md` state. Sentinel
    markers in the nudge block make updates trivial.
-3. **Atomic writes.** Every file write goes through `_atomic_write_text`
-   which uses `tempfile.mkstemp` + `os.replace`. Partial writes are
-   impossible. Symlink targets are refused.
+3. **Atomic writes.** Whole-file writes go through `install::atomic_write`
+   (CLAUDE.md, SKILL.md) or `fs::atomic_write_text` (baselines, SARIF): a
+   temp file in the same directory, then a rename, so a partial file is
+   never visible. Symlink targets are refused. (`history.jsonl` is
+   append-only under an advisory lock.)
 4. **Pure string prompt builders.** `build_*_prompt` functions take
-   dataclasses in and return strings out. No I/O. Easy to unit-test.
-5. **CLI subcommands return exit codes, not sys.exit.** All paths funnel
-   through `main()` which applies the return code after the `ensure_nudge`
-   lifecycle hook has run.
+   config structs in and return strings out. No I/O. Easy to unit-test.
+5. **CLI subcommands return exit codes.** Every handler returns an
+   `ExitCode` that `main()` returns; nothing calls `process::exit`
+   mid-handler.
