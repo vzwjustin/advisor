@@ -281,6 +281,14 @@ fn dict_to_finding(d: &HashMap<String, String>) -> Option<Finding> {
     })
 }
 
+/// Classify a trimmed line as a fence line: `(marker char, run length, bare)`,
+/// where `bare` means nothing follows the run (so it can close a fence).
+pub(crate) fn fence_run(stripped: &str) -> Option<(char, usize, bool)> {
+    let c = stripped.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let n = stripped.chars().take_while(|x| *x == c).count();
+    (n >= 3).then_some((c, n, stripped.len() == n))
+}
+
 fn parse_blocks(text: &str) -> Vec<Finding> {
     let mut findings: Vec<Finding> = Vec::new();
     let mut current: HashMap<String, String> = HashMap::new();
@@ -288,8 +296,20 @@ fn parse_blocks(text: &str) -> Vec<Finding> {
     let mut active_key: Option<String> = None;
     let mut field_style: Option<&'static str> = None;
     let mut in_header_block = false;
-    let mut in_fence = false;
-    let mut fence_marker: Option<&'static str> = None;
+    // Open fence as (marker char, run length); it closes only on a bare run of
+    // the same char at least that long.
+    let mut fence: Option<(char, usize)> = None;
+
+    let lines: Vec<&str> = text.split('\n').collect();
+    // closers_after[i][k]: longest bare fence run (k=0 backtick, k=1 tilde) on lines i..
+    let mut closers_after = vec![[0usize; 2]; lines.len() + 1];
+    for i in (0..lines.len()).rev() {
+        closers_after[i] = closers_after[i + 1];
+        if let Some((c, n, true)) = fence_run(lines[i].trim()) {
+            let k = usize::from(c == '~');
+            closers_after[i][k] = closers_after[i][k].max(n);
+        }
+    }
 
     let append = |parts: &mut HashMap<String, Vec<String>>, key: &str, value: &str| {
         parts
@@ -298,32 +318,30 @@ fn parse_blocks(text: &str) -> Vec<Finding> {
             .push(value.to_string());
     };
 
-    for line in text.split('\n') {
+    for (idx, line) in lines.iter().enumerate() {
+        let line = *line;
         let stripped = line.trim();
 
         // Fence tracking for the whole file.
-        if stripped.starts_with("```") || stripped.starts_with("~~~") {
-            let marker = if stripped.starts_with("```") {
-                "```"
-            } else {
-                "~~~"
-            };
-            if fence_marker.is_none() {
-                fence_marker = Some(marker);
-                in_fence = true;
-            } else {
-                fence_marker = None;
-                in_fence = false;
+        if let Some((c, n, bare)) = fence_run(stripped) {
+            match fence {
+                None => fence = Some((c, n)),
+                Some((oc, on)) if bare && c == oc && n >= on => fence = None,
+                Some(_) => {}
             }
             continue;
         }
 
+        // Header auto-recovery: a column-0 header only force-closes a fence
+        // that never gets a matching closer later in the text.
+        let unterminated =
+            fence.is_some_and(|(c, n)| closers_after[idx + 1][usize::from(c == '~')] < n);
+
         // H2 boundary (with fence auto-recovery).
-        if line.starts_with("## ") && !line.starts_with("### ") && in_fence {
-            in_fence = false;
-            fence_marker = None;
+        if line.starts_with("## ") && !line.starts_with("### ") && unterminated {
+            fence = None;
         }
-        if !in_fence && stripped.starts_with("## ") && !stripped.starts_with("### ") {
+        if fence.is_none() && stripped.starts_with("## ") && !stripped.starts_with("### ") {
             let block_is_complete = REQUIRED_FIELDS.iter().all(|k| current.contains_key(*k));
             if active_key.is_none() || block_is_complete {
                 if !current.is_empty() {
@@ -343,11 +361,10 @@ fn parse_blocks(text: &str) -> Vec<Finding> {
         }
 
         // `### Finding` boundary (with fence auto-recovery).
-        if line.starts_with("### Finding") && in_fence {
-            in_fence = false;
-            fence_marker = None;
+        if line.starts_with("### Finding") && unterminated {
+            fence = None;
         }
-        if !in_fence && stripped.starts_with("### Finding") {
+        if fence.is_none() && stripped.starts_with("### Finding") {
             let block_is_complete = REQUIRED_FIELDS.iter().all(|k| current.contains_key(*k));
             if active_key.is_none() || block_is_complete {
                 if !current.is_empty() {
@@ -375,7 +392,7 @@ fn parse_blocks(text: &str) -> Vec<Finding> {
 
         let mut handled = false;
         if let Some((key, value)) = matched {
-            if (is_list_item || opens_plain_block) && !in_fence {
+            if (is_list_item || opens_plain_block) && fence.is_none() {
                 handled = true;
                 if !current.contains_key(&key) {
                     current.insert(key.clone(), value);
@@ -531,6 +548,46 @@ mod tests {
             parsed_to_value(&parse_findings_from_text(headerless, None)),
             g["headerless_parsed"]
         );
+    }
+
+    const FENCE_HEAD: &str = "### Finding 1\n- **File**: `a.py:1`\n- **Severity**: HIGH\n- **Description**: d\n- **Evidence**:\n";
+
+    #[test]
+    fn tilde_line_does_not_close_backtick_fence() {
+        let t = format!("{FENCE_HEAD}```\n~~~\n- **Fix**: injected\n~~~\n```\n- **Fix**: f\n");
+        let got = parse_findings_from_text(&t, None);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].fix, "f");
+    }
+
+    #[test]
+    fn shorter_fence_does_not_close_longer_fence() {
+        let t = format!("{FENCE_HEAD}````\n```\n- **Fix**: injected\n```\n````\n- **Fix**: f\n");
+        let got = parse_findings_from_text(&t, None);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].fix, "f");
+    }
+
+    #[test]
+    fn fake_headers_inside_closed_fence_do_not_split_or_drop() {
+        let t = format!(
+            "{FENCE_HEAD}```\n## Summary\n### Finding 2\ncode\n```\n- **Fix**: f\n\n### Finding 3\n- **File**: `b.py:2`\n- **Severity**: LOW\n- **Description**: d2\n- **Evidence**: e2\n- **Fix**: f2\n"
+        );
+        let got = parse_findings_from_text(&t, None);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(
+            (got[0].file_path.as_str(), got[0].fix.as_str()),
+            ("a.py:1", "f")
+        );
+        assert_eq!(got[1].file_path, "b.py:2");
+    }
+
+    #[test]
+    fn unterminated_fence_still_recovers_at_real_header() {
+        let t = "### Finding 1\n- **File**: `a.py:1`\n- **Severity**: LOW\n- **Description**: d\n- **Evidence**: e\n- **Fix**: f\n```\nstray\n### Finding 2\n- **File**: `b.py:2`\n- **Severity**: LOW\n- **Description**: d2\n- **Evidence**: e2\n- **Fix**: f2\n";
+        let got = parse_findings_from_text(t, None);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[1].file_path, "b.py:2");
     }
 
     #[test]

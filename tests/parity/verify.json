@@ -44,7 +44,17 @@
       "expected_vs_actual": "foo -> bar"
     }
   ],
-  "fenced_parsed": [],
+  "fenced_parsed": [
+    {
+      "file_path": "a.py:1",
+      "severity": "HIGH",
+      "description": "d",
+      "evidence": "code here",
+      "fix": "f",
+      "rule_id": null,
+      "expected_vs_actual": ""
+    }
+  ],
   "invented_severity_parsed": [
     {
       "file_path": "a.py:1",
