@@ -277,15 +277,15 @@ fn stdin_has_data() -> bool {
 }
 
 /// Resolve `--context` / `--context -` (stdin) to the context string stored on
-/// [`TeamConfig`]. Mirrors Python `_resolve_context`.
-pub fn resolve_cli_context(raw: Option<&str>) -> String {
+/// [`TeamConfig`]. Mirrors Python `_resolve_context`. Over-cap or unreadable
+/// stdin is an `Err`.
+pub fn resolve_cli_context(raw: Option<&str>) -> Result<String, String> {
     match raw {
-        None | Some("") => String::new(),
-        Some("-") => read_stdin_blocking("", STDIN_READ_LIMIT).unwrap_or_else(|e| {
-            eprintln!("✗ --context -: {e}");
-            std::process::exit(2);
-        }),
-        Some(s) => s.to_string(),
+        None | Some("") => Ok(String::new()),
+        Some("-") => {
+            read_stdin_blocking("", STDIN_READ_LIMIT).map_err(|e| format!("--context -: {e}"))
+        }
+        Some(s) => Ok(s.to_string()),
     }
 }
 
@@ -595,10 +595,10 @@ mod tests {
 
     #[test]
     fn resolve_cli_context_reads_literal_and_empty() {
-        assert_eq!(resolve_cli_context(None), "");
-        assert_eq!(resolve_cli_context(Some("")), "");
+        assert_eq!(resolve_cli_context(None).unwrap(), "");
+        assert_eq!(resolve_cli_context(Some("")).unwrap(), "");
         assert_eq!(
-            resolve_cli_context(Some("find auth bugs")),
+            resolve_cli_context(Some("find auth bugs")).unwrap(),
             "find auth bugs"
         );
     }

@@ -703,16 +703,22 @@ fn read_scan_content_inner(path: &str) -> std::io::Result<String> {
     const TAIL_BYTES: u64 = (TAIL_EXTRA * 4) as u64;
     let mut file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
+    // A file this small is read whole (<= 5 KiB), so head and tail cannot leave a gap.
+    let whole = size <= HEAD_BYTES + TAIL_BYTES;
     let mut buf = Vec::new();
-    (&mut file).take(HEAD_BYTES).read_to_end(&mut buf)?;
+    (&mut file)
+        .take(if whole {
+            HEAD_BYTES + TAIL_BYTES
+        } else {
+            HEAD_BYTES
+        })
+        .read_to_end(&mut buf)?;
     let head = String::from_utf8_lossy(&buf);
-    if size <= HEAD_BYTES {
+    if whole {
         return Ok(head.into_owned());
     }
     let mut out: String = head.chars().take(CONTENT_SCAN_LIMIT).collect();
-    file.seek(SeekFrom::Start(
-        size.saturating_sub(TAIL_BYTES).max(HEAD_BYTES),
-    ))?;
+    file.seek(SeekFrom::Start(size - TAIL_BYTES))?;
     let mut tail = Vec::new();
     file.take(TAIL_BYTES).read_to_end(&mut tail)?;
     // The seek may land mid-character: drop leading UTF-8 continuation bytes.
@@ -1819,6 +1825,25 @@ mod advisorignore_load_and_scan_tests {
         );
         assert!(late_rank.priority > by(&paths[1]).priority, "{ranked:?}");
         assert_eq!(late_rank.priority, by(&paths[2]).priority, "{ranked:?}");
+    }
+
+    #[test]
+    fn read_scan_content_leaves_no_gap_between_head_and_tail() {
+        // 4200 bytes: the keyword at byte 3991 is in the last 256 chars but past the head bytes.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("gap.py");
+        let mut text = "a".repeat(4200);
+        text.replace_range(3991..3999, "password");
+        std::fs::write(&path, &text).unwrap();
+        let out = read_scan_content(&path.to_string_lossy()).unwrap();
+        assert!(out.contains("password"), "{}", out.len());
+        // Same just above the whole-file threshold, where head + tail are joined.
+        let mut text = "a".repeat(6000);
+        text.replace_range(5900..5908, "password");
+        std::fs::write(&path, &text).unwrap();
+        let out = read_scan_content(&path.to_string_lossy()).unwrap();
+        assert!(out.contains("password"));
+        assert_eq!(out.chars().count(), CONTENT_SCAN_LIMIT + 1 + TAIL_EXTRA);
     }
 
     #[test]

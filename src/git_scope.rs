@@ -2,6 +2,7 @@
 //! `--since REF` / `--staged` / `--branch REF`. Returns absolute paths of
 //! existing files. Errors surface as `GitScopeError` (a `String` here).
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ static REF_ALLOWED: LazyLock<Regex> =
 
 /// Run `git <args>` in `cwd`, returning non-empty stdout lines. Mirrors `_run_git`.
 fn run_git(cwd: &Path, args: &[&str]) -> Result<Vec<String>, String> {
-    let stdout = run_git_bytes(cwd, args)?;
+    let stdout = run_git_bytes(cwd, args, &[])?;
     let stdout = String::from_utf8_lossy(&stdout);
     Ok(stdout
         .lines()
@@ -31,7 +32,8 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<Vec<String>, String> {
 /// entries as raw bytes. Without `-z`, git quotes non-ASCII names
 /// (`"caf\303\251.py"`), which never match a file on disk.
 fn run_git_z(cwd: &Path, args: &[&str]) -> Result<Vec<Vec<u8>>, String> {
-    let stdout = run_git_bytes(cwd, args)?;
+    let env = filter_override_env(cwd)?;
+    let stdout = run_git_bytes(cwd, args, &env)?;
     Ok(stdout
         .split(|b| *b == 0)
         .filter(|e| !e.is_empty())
@@ -39,8 +41,9 @@ fn run_git_z(cwd: &Path, args: &[&str]) -> Result<Vec<Vec<u8>>, String> {
         .collect())
 }
 
-/// Repo-local config comes from the (untrusted) checkout under review: never let
-/// it name a command (`core.fsmonitor`) or a hooks directory for our git calls.
+/// Repo-local config and `.gitattributes` come from the (untrusted) checkout
+/// under review. Every call disables `core.fsmonitor` and hooks; the diff calls
+/// also blank every configured filter command (see [`filter_override_env`]).
 const GIT_HARDENING_ARGS: [&str; 4] = [
     "-c",
     "core.fsmonitor=false",
@@ -54,8 +57,53 @@ fn git_command(args: &[&str]) -> Command {
     cmd
 }
 
-fn run_git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+/// Env that disables every `filter.<driver>.clean` / `.process` command (and
+/// `.required`, so a blanked LFS-style filter is not a fatal error): comparing
+/// against the working tree hashes racily-clean files through the clean filter,
+/// i.e. runs a command the repo names. `GIT_CONFIG_KEY_n` is used instead of
+/// `-c` because `-c` cannot override a driver whose name contains `=`. Needs
+/// git >= 2.31; older git ignores it. Reading the config runs nothing.
+fn filter_override_env(cwd: &Path) -> Result<Vec<(OsString, OsString)>, String> {
+    let names = run_git_bytes(cwd, &["config", "--list", "--name-only", "-z"], &[])?;
+    let keys: Vec<&[u8]> = names
+        .split(|b| *b == 0)
+        .filter(|k| {
+            k.starts_with(b"filter.")
+                && [&b".clean"[..], b".process", b".required"]
+                    .iter()
+                    .any(|suffix| k.ends_with(suffix))
+        })
+        .collect();
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut env = vec![("GIT_CONFIG_COUNT".into(), keys.len().to_string().into())];
+    for (i, key) in keys.into_iter().enumerate() {
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt as _;
+        let value = if key.ends_with(b".required") {
+            "false"
+        } else {
+            ""
+        };
+        #[cfg(unix)]
+        let key = std::ffi::OsStr::from_bytes(key).to_os_string();
+        // shortcut: a non-UTF-8 driver name is mangled on Windows; fine for UTF-8 configs.
+        #[cfg(not(unix))]
+        let key = OsString::from(String::from_utf8_lossy(key).into_owned());
+        env.push((format!("GIT_CONFIG_KEY_{i}").into(), key));
+        env.push((format!("GIT_CONFIG_VALUE_{i}").into(), value.into()));
+    }
+    Ok(env)
+}
+
+fn run_git_bytes(
+    cwd: &Path,
+    args: &[&str],
+    env: &[(OsString, OsString)],
+) -> Result<Vec<u8>, String> {
     let mut child = match git_command(args)
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -184,20 +232,11 @@ fn resolve_files(repo: &Path, rel_paths: &[Vec<u8>]) -> Vec<String> {
 }
 
 /// Files changed between `ref` and the working tree. Mirrors `files_since`.
+/// Plumbing `diff-index` neither refreshes nor writes the reviewed repo's index;
+/// it may also list stat-dirty but unchanged files.
 pub fn files_since(target: &Path, git_ref: &str) -> Result<Vec<String>, String> {
     let repo = repo_root(target)?;
-    let lines = run_git_z(
-        &repo,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--name-only",
-            "-z",
-            git_ref,
-            "--",
-        ],
-    )?;
+    let lines = run_git_z(&repo, &["diff-index", "--name-only", "-z", git_ref, "--"])?;
     Ok(resolve_files(&repo, &lines))
 }
 
@@ -399,6 +438,69 @@ mod hardening_tests {
         let since = files_since(&repo, "HEAD~1").unwrap();
         assert_eq!(since.len(), 1, "{since:?}");
         assert!(!marker.exists(), "repo-local core.fsmonitor was executed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_local_clean_filter_is_not_executed_by_files_since() {
+        use std::os::unix::fs::PermissionsExt;
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "."]);
+        // Two drivers: a plain one and one whose name contains `=` (`-c` cannot reach it).
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "a.py filter=evil\nc.py filter=we=ird\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("a.py"), "x=1\n").unwrap();
+        std::fs::write(repo.join("c.py"), "z=1\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "a"]);
+        std::fs::write(repo.join("b.py"), "y=1\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "b"]);
+
+        let marker = tmp.path().join("marker");
+        let script = tmp.path().join("filter.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = script.to_string_lossy();
+        git(&repo, &["config", "filter.evil.clean", &script]);
+        git(&repo, &["config", "filter.evil.required", "true"]);
+        git(&repo, &["config", "filter.we=ird.clean", &script]);
+        // An index older than the files makes every entry racily clean, so git
+        // re-hashes the working-tree files (through the clean filter) to compare.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(repo.join(".git/index"))
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30),
+            )
+            .unwrap();
+
+        let since = files_since(&repo, "HEAD~1").unwrap();
+        assert!(since.iter().any(|p| p.ends_with("b.py")), "{since:?}");
+        assert!(!marker.exists(), "repo-local clean filter was executed");
     }
 }
 

@@ -3216,7 +3216,13 @@ fn cmd_prompt(args: PromptArgs) -> ExitCode {
         inp.preset = Some(p.to_string());
     }
     inp.file_types = args.file_types.clone();
-    inp.context = advisor::config::resolve_cli_context(args.context.as_deref());
+    inp.context = match advisor::config::resolve_cli_context(args.context.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("✗ {e}");
+            return ExitCode::from(2);
+        }
+    };
     let cfg = default_team_config(inp);
 
     let text = match args.step.as_str() {
@@ -3515,7 +3521,7 @@ mod tests {
     #[test]
     fn prompt_accepts_context_flag() {
         let mut inp = TeamConfigInput::new(".");
-        inp.context = advisor::config::resolve_cli_context(Some("find security bugs"));
+        inp.context = advisor::config::resolve_cli_context(Some("find security bugs")).unwrap();
         let cfg = default_team_config(inp);
         let text = build_advisor_prompt(&cfg, "");
         assert!(text.contains("find security bugs"));

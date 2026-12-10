@@ -25,6 +25,10 @@ pub const PRICING_AS_OF: (i32, u32, u32) = (2026, 11, 3);
 /// Ceiling on a user-supplied price (cents per Mtok) so cost arithmetic cannot overflow.
 const MAX_PRICE_CENTS_PER_MTOK: i64 = 1_000_000_000;
 
+/// Per-file size cap for token estimates: a sparse multi-EiB file in a reviewed
+/// tarball must not overflow the i64 token sums.
+const MAX_FILE_BYTES: u64 = 1 << 30;
+
 /// Ceiling on `max_fixes_per_runner` so `fix_rounds` arithmetic cannot overflow.
 const MAX_FIXES_PER_RUNNER: i64 = 10_000;
 
@@ -133,7 +137,7 @@ fn tokens_for_file(path: &str, target: Option<&Path>) -> i64 {
         }
     }
     match std::fs::metadata(path) {
-        Ok(m) => (m.len() as f64 / CHARS_PER_TOKEN) as i64,
+        Ok(m) => (m.len().min(MAX_FILE_BYTES) as f64 / CHARS_PER_TOKEN) as i64,
         Err(_) => 0,
     }
 }
@@ -201,7 +205,7 @@ pub fn estimate_cost(
         let t = *token_cache
             .entry(task.file_path.as_str())
             .or_insert_with(|| tokens_for_file(&task.file_path, target));
-        content_tokens += t;
+        content_tokens = content_tokens.saturating_add(t);
     }
 
     let explorer_limit = max_explorers.max(0);
@@ -235,24 +239,32 @@ pub fn estimate_cost(
     }
 
     // MAX scenario.
-    let fix_rounds = max_fixes_per_runner.max(0) * runner_count;
-    let advisor_in_max = advisor_in_min + fix_rounds * PER_MESSAGE_OVERHEAD_TOKENS * 2;
+    let fix_rounds = max_fixes_per_runner.max(0).saturating_mul(runner_count);
+    let advisor_in_max =
+        advisor_in_min.saturating_add(fix_rounds.saturating_mul(PER_MESSAGE_OVERHEAD_TOKENS * 2));
     let avg_file_tokens = content_tokens / file_count.max(1);
     let (explorer_in_max, explorer_out_max, runner_in_max, runner_out_max) = if three_tier {
-        let runner_in =
-            runner_in_min + fix_rounds * (avg_file_tokens / 2 + PER_MESSAGE_OVERHEAD_TOKENS);
+        let runner_in = runner_in_min.saturating_add(
+            fix_rounds.saturating_mul(avg_file_tokens / 2 + PER_MESSAGE_OVERHEAD_TOKENS),
+        );
         (
             explorer_in_min,
             explorer_out_min,
             runner_in,
-            runner_out_min + fix_rounds * 600,
+            runner_out_min.saturating_add(fix_rounds.saturating_mul(600)),
         )
     } else {
-        let runner_in =
-            runner_in_min + fix_rounds * (avg_file_tokens + PER_MESSAGE_OVERHEAD_TOKENS);
-        (0, 0, runner_in, runner_out_min + fix_rounds * 600)
+        let runner_in = runner_in_min.saturating_add(
+            fix_rounds.saturating_mul(avg_file_tokens + PER_MESSAGE_OVERHEAD_TOKENS),
+        );
+        (
+            0,
+            0,
+            runner_in,
+            runner_out_min.saturating_add(fix_rounds.saturating_mul(600)),
+        )
     };
-    let advisor_out_max = advisor_out_min + fix_rounds * 200;
+    let advisor_out_max = advisor_out_min.saturating_add(fix_rounds.saturating_mul(200));
 
     let (adv_in_c, adv_out_c) = *pricing
         .get(family_of(advisor_model))
@@ -666,6 +678,40 @@ mod pricing_overflow_tests {
         )
         .unwrap();
         assert!(est.cost_usd_min > 0.0 && est.cost_usd_max >= est.cost_usd_min);
+    }
+
+    #[test]
+    fn huge_sparse_file_is_clamped_in_token_estimate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("huge.py");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(1 << 42) // sparse 4 TiB
+            .unwrap();
+        let p = path.to_string_lossy().into_owned();
+        assert_eq!(
+            tokens_for_file(&p, None),
+            (MAX_FILE_BYTES as f64 / CHARS_PER_TOKEN) as i64
+        );
+        let tasks = vec![FocusTask {
+            file_path: p,
+            priority: 5,
+            prompt: "p".into(),
+        }];
+        let est = estimate_cost(
+            &tasks,
+            None,
+            "opus",
+            "sonnet",
+            MAX_FIXES_PER_RUNNER,
+            Some(5),
+            "haiku",
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(est.input_tokens_max > est.input_tokens_min && est.cost_usd_max > 0.0);
     }
 
     #[test]
