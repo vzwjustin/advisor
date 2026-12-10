@@ -1160,25 +1160,60 @@ fn cmd_suppressions(target: &str, expired_only: bool, json: bool) -> ExitCode {
         String::new(),
     ];
     for e in &entries {
-        let scope = e
-            .file
-            .clone()
-            .unwrap_or_else(|| format!("glob:{}", e.file_glob.clone().unwrap_or_default()));
-        let stamp = e
-            .until
-            .as_ref()
-            .map(|u| format!(" until {u}"))
-            .unwrap_or_default();
-        let mark = if e.expired { " (expired)" } else { "" };
-        lines.push(format!("- `{}` → `{scope}`{stamp}{mark}", e.rule_id));
-        if !e.reason.is_empty() {
-            lines.push(format!("  - _{}_", e.reason));
-        }
+        lines.extend(suppression_lines(e));
     }
     // Python: print(colorize_markdown("\n".join(lines) + "\n")) → body + "\n\n".
     let body = format!("{}\n\n", lines.join("\n"));
     print!("{body}");
     ExitCode::SUCCESS
+}
+
+/// Markdown lines for one suppression. The file is repo-controlled, so
+/// terminal control sequences are stripped before anything is printed.
+fn suppression_lines(e: &advisor::suppressions::Suppression) -> Vec<String> {
+    let strip = advisor::style::strip_ansi;
+    let scope = e
+        .file
+        .clone()
+        .unwrap_or_else(|| format!("glob:{}", e.file_glob.clone().unwrap_or_default()));
+    let stamp = e
+        .until
+        .as_ref()
+        .map(|u| format!(" until {u}"))
+        .unwrap_or_default();
+    let mark = if e.expired { " (expired)" } else { "" };
+    let mut lines = vec![format!(
+        "- `{}` → `{}`{stamp}{mark}",
+        strip(&e.rule_id),
+        strip(&scope)
+    )];
+    if !e.reason.is_empty() {
+        lines.push(format!("  - _{}_", strip(&e.reason)));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod suppression_lines_tests {
+    use super::suppression_lines;
+
+    #[test]
+    fn terminal_escapes_in_suppressions_file_are_stripped() {
+        let e = advisor::suppressions::Suppression {
+            rule_id: "advisor/low/\x1b[31mx".into(),
+            reason: "r\x1b]0;pwn\x07eason".into(),
+            file: Some("a\x1b[2Jb.py".into()),
+            file_glob: None,
+            until: None,
+            expired: false,
+        };
+        let out = suppression_lines(&e).join("\n");
+        assert!(!out.contains('\x1b') && !out.contains('\x07'), "{out:?}");
+        assert!(
+            out.contains("advisor/low/x") && out.contains("ab.py"),
+            "{out:?}"
+        );
+    }
 }
 
 /// `advisor presets [--json]` — mirrors the Python CLI handler.
@@ -1578,7 +1613,11 @@ fn read_findings_input(from_file: Option<&str>) -> Result<Option<String>, String
             if !p.is_file() {
                 return Err(format!("findings input {path} is not a regular file"));
             }
-            let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
+            // Bounded read: never pull more than the cap (+1 to detect overflow) into memory.
+            let mut bytes = Vec::new();
+            std::fs::File::open(p)
+                .and_then(|f| f.take((STDIN_LIMIT + 1) as u64).read_to_end(&mut bytes))
+                .map_err(|e| e.to_string())?;
             if bytes.len() > STDIN_LIMIT {
                 return Err(format!(
                     "findings input {path} exceeds {STDIN_LIMIT}-byte cap; refusing to load"
@@ -1605,26 +1644,36 @@ fn read_findings_input(from_file: Option<&str>) -> Result<Option<String>, String
     }
 }
 
-/// Parse findings input text — JSON (array, or object with `findings` /
-/// `findings_in_batch`) or markdown fallback. Mirrors `_load_findings_from_input`'s
+/// Parse findings input text — JSON (array, or object with `findings_in_batch` /
+/// `findings`) or markdown fallback. Mirrors `_load_findings_from_input`'s
 /// parsing (severity canonicalized, `<incomplete>` sentinel filtered).
-fn parse_findings_input(text: &str) -> Vec<Finding> {
+///
+/// `None` = unrecognised input: empty or truncated text, NDJSON, a bare finding
+/// object, JSON with no findings array, an array none of whose entries is a
+/// usable finding, markdown with no findings. `Some(vec![])` is an explicit
+/// clean run (`[]`, `{"findings": []}`). Of the two object keys the first
+/// non-empty array wins, so a `null` or empty key never shadows real findings.
+fn parse_findings_input(text: &str) -> Option<Vec<Finding>> {
     let stripped = text.trim().trim_start_matches('\u{FEFF}');
     if stripped.starts_with('{') || stripped.starts_with('[') {
         if let Ok(doc) = serde_json::from_str::<serde_json::Value>(stripped) {
-            let raw: Vec<serde_json::Value> = if let Some(obj) = doc.as_object() {
-                obj.get("findings_in_batch")
-                    .or_else(|| obj.get("findings"))
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default()
-            } else if let Some(arr) = doc.as_array() {
-                arr.clone()
-            } else {
-                Vec::new()
+            let raw: &[serde_json::Value] = match &doc {
+                serde_json::Value::Array(a) => a,
+                serde_json::Value::Object(o) => {
+                    let arrays: Vec<&Vec<serde_json::Value>> = ["findings_in_batch", "findings"]
+                        .iter()
+                        .filter_map(|k| o.get(*k)?.as_array())
+                        .collect();
+                    arrays
+                        .iter()
+                        .find(|a| !a.is_empty())
+                        .or(arrays.first())
+                        .copied()?
+                }
+                _ => return None,
             };
             let mut findings = Vec::new();
-            for f in &raw {
+            for f in raw {
                 let Some(m) = f.as_object() else { continue };
                 let get = |k: &str| m.get(k).and_then(|v| v.as_str()).unwrap_or("");
                 let file_path = match m.get("file_path").and_then(|v| v.as_str()) {
@@ -1657,27 +1706,142 @@ fn parse_findings_input(text: &str) -> Vec<Finding> {
                     expected_vs_actual: get("expected_vs_actual").to_string(),
                 });
             }
-            return findings;
+            // Entries present but none usable is not a clean run.
+            return (raw.is_empty() || !findings.is_empty()).then_some(findings);
         }
     }
     // Markdown fallback (mirrors parse_findings_from_text(None)).
-    parse_findings_from_text(text, None)
+    Some(parse_findings_from_text(text, None)).filter(|f| !f.is_empty())
 }
 
-/// True when `text` is a JSON array, or a JSON object with a `findings` /
-/// `findings_in_batch` array, that holds no findings: an explicit "clean run".
-/// Empty input and unparseable text are not.
-fn is_explicit_empty_findings(text: Option<&str>) -> bool {
-    let Some(text) = text else { return false };
-    let stripped = text.trim().trim_start_matches('\u{FEFF}');
-    match serde_json::from_str::<serde_json::Value>(stripped) {
-        Ok(serde_json::Value::Array(a)) => a.is_empty(),
-        Ok(serde_json::Value::Object(o)) => ["findings_in_batch", "findings"].iter().any(|k| {
-            o.get(*k)
-                .and_then(|v| v.as_array())
-                .is_some_and(|a| a.is_empty())
-        }),
-        _ => false,
+/// Read and parse findings for `baseline create|diff`. On unusable input
+/// (stdin TTY, unrecognised or empty-unexplained text) prints the error and
+/// returns exit 2; `refusal` says what the command refuses to do instead.
+fn load_baseline_findings(
+    cmd: &str,
+    from_file: Option<&str>,
+    refusal: &str,
+) -> Result<Vec<Finding>, ExitCode> {
+    let text = match read_findings_input(from_file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("✗ {e}");
+            return Err(ExitCode::from(2));
+        }
+    };
+    let Some(text) = text else {
+        eprintln!("✗ baseline {cmd}: no findings on stdin and no --from FILE; {refusal}");
+        return Err(ExitCode::from(2));
+    };
+    parse_findings_input(&text).ok_or_else(|| {
+        eprintln!(
+            "✗ baseline {cmd}: no findings could be read from the input (empty or unrecognised); {refusal}. For a genuinely clean run, pass `[]` or `{{\"findings\": []}}`."
+        );
+        ExitCode::from(2)
+    })
+}
+
+#[cfg(test)]
+mod findings_input_tests {
+    use super::{load_baseline_findings, parse_findings_input, read_findings_input};
+
+    fn count(text: &str) -> Option<usize> {
+        parse_findings_input(text).map(|f| f.len())
+    }
+
+    const ONE: &str = r#"{"file_path":"a.py:1","severity":"HIGH","description":"d"}"#;
+
+    #[test]
+    fn only_a_well_formed_empty_list_counts_as_a_clean_run() {
+        assert_eq!(count("[]"), Some(0));
+        assert_eq!(count(" {\"findings\": []} \n"), Some(0));
+        assert_eq!(count("{\"findings_in_batch\": []}"), Some(0));
+        assert_eq!(count(""), None);
+        assert_eq!(count("\n"), None);
+        assert_eq!(count("not json {{"), None);
+        assert_eq!(count("{\"file_path\": \"a.py\"}"), None);
+    }
+
+    #[test]
+    fn unrecognised_json_shapes_are_not_a_clean_run() {
+        assert_eq!(count("{}"), None); // object with no findings key
+        assert_eq!(count(&format!("[{ONE}")), None); // truncated
+        assert_eq!(count(&format!("{ONE}\n{ONE}")), None); // NDJSON
+        assert_eq!(count(ONE), None); // bare single finding
+        assert_eq!(count("{\"findings\": null}"), None);
+        assert_eq!(count("{\"findings\": \"x\"}"), None);
+        assert_eq!(count("[{\"nope\": 1}]"), None); // entries all unusable
+        assert_eq!(count(&format!("[{ONE}, {{\"nope\": 1}}]")), Some(1));
+    }
+
+    #[test]
+    fn two_keys_use_one_precedence_and_empty_or_null_never_shadows_findings() {
+        let arr = format!("[{ONE}]");
+        // Empty first key must not hide real findings in the second.
+        assert_eq!(
+            count(&format!(
+                "{{\"findings_in_batch\": [], \"findings\": {arr}}}"
+            )),
+            Some(1)
+        );
+        // null first key must not shadow a real array.
+        assert_eq!(
+            count(&format!(
+                "{{\"findings_in_batch\": null, \"findings\": {arr}}}"
+            )),
+            Some(1)
+        );
+        // Both non-empty: findings_in_batch wins.
+        assert_eq!(
+            count(&format!(
+                "{{\"findings_in_batch\": {arr}, \"findings\": [{ONE}, {ONE}]}}"
+            )),
+            Some(1)
+        );
+        // null first key + empty second is an explicit clean run.
+        assert_eq!(
+            count("{\"findings_in_batch\": null, \"findings\": []}"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn baseline_diff_input_that_is_garbage_exits_2() {
+        let dir = std::env::temp_dir().join(format!("advisor_diff_garbage_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |body: &str| {
+            let p = dir.join("in.json");
+            std::fs::write(&p, body).unwrap();
+            load_baseline_findings("diff", p.to_str(), "refusing to diff")
+        };
+        for garbage in [
+            "",
+            "{",
+            &format!("{ONE}\n{ONE}"),
+            ONE,
+            "{}",
+            "[{\"nope\":1}]",
+        ] {
+            assert_eq!(load(garbage).unwrap_err(), std::process::ExitCode::from(2));
+        }
+        assert!(load("[]").unwrap().is_empty());
+        assert_eq!(load(&format!("[{ONE}]")).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn findings_file_over_the_cap_is_refused() {
+        let dir = std::env::temp_dir().join(format!("advisor_findings_cap_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("big.json");
+        // Sparse: no real disk use, and the read must stop at cap + 1.
+        std::fs::File::create(&p)
+            .unwrap()
+            .set_len((super::STDIN_LIMIT + 1) as u64)
+            .unwrap();
+        let err = read_findings_input(p.to_str()).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1694,29 +1858,14 @@ fn cmd_baseline(action: BaselineAction) -> ExitCode {
             let out = output
                 .map(PathBuf::from)
                 .unwrap_or_else(|| target.join(".advisor").join("baseline.jsonl"));
-            let text = match read_findings_input(from_file.as_deref()) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("✗ {e}");
-                    return ExitCode::from(2);
-                }
+            let findings = match load_baseline_findings(
+                "create",
+                from_file.as_deref(),
+                "refusing to write an empty baseline",
+            ) {
+                Ok(f) => f,
+                Err(code) => return code,
             };
-            let findings = text
-                .as_deref()
-                .map(parse_findings_input)
-                .unwrap_or_default();
-            if findings.is_empty() && from_file.is_none() && std::io::stdin().is_terminal() {
-                eprintln!(
-                    "✗ baseline create: no findings on stdin and no --from FILE; refusing to overwrite baseline with zero findings"
-                );
-                return ExitCode::from(2);
-            }
-            if findings.is_empty() && !is_explicit_empty_findings(text.as_deref()) {
-                eprintln!(
-                    "✗ baseline create: no findings could be read from the input (empty or unrecognised); refusing to write an empty baseline. For a genuinely clean run, pass `[]` or `{{\"findings\": []}}`."
-                );
-                return ExitCode::from(2);
-            }
             let entries = findings_to_entries(&findings);
             if let Err(e) = write_baseline(&out, &entries) {
                 eprintln!("✗ {e}");
@@ -1758,18 +1907,21 @@ fn cmd_baseline(action: BaselineAction) -> ExitCode {
                 }
                 return ExitCode::from(2);
             }
-            let baseline = read_baseline(&bpath);
-            let text = match read_findings_input(from_file.as_deref()) {
-                Ok(t) => t,
+            let baseline = match read_baseline(&bpath) {
+                Ok(b) => b,
                 Err(e) => {
                     eprintln!("✗ {e}");
                     return ExitCode::from(2);
                 }
             };
-            let findings = text
-                .as_deref()
-                .map(parse_findings_input)
-                .unwrap_or_default();
+            let findings = match load_baseline_findings(
+                "diff",
+                from_file.as_deref(),
+                "refusing to report every baseline entry as fixed",
+            ) {
+                Ok(f) => f,
+                Err(code) => return code,
+            };
             let diff = diff_against_baseline(&findings, &baseline);
             if json {
                 let payload = serde_json::json!({
@@ -1799,10 +1951,7 @@ fn cmd_baseline(action: BaselineAction) -> ExitCode {
             if !diff.new.is_empty() {
                 lines.push("### New".to_string());
                 for f in &diff.new {
-                    lines.push(format!(
-                        "- [{}] `{}` — {}",
-                        f.severity, f.file_path, f.description
-                    ));
+                    lines.push(new_finding_line(f));
                 }
             }
             // Python prints `rstrip + "\n"` then print() adds another newline.
@@ -1810,6 +1959,85 @@ fn cmd_baseline(action: BaselineAction) -> ExitCode {
             print!("{body}");
             ExitCode::SUCCESS
         }
+    }
+}
+
+/// One `### New` bullet of `baseline diff`. Path and description come from the
+/// findings input, so terminal control sequences are stripped before printing.
+fn new_finding_line(f: &Finding) -> String {
+    let strip = advisor::style::strip_ansi;
+    format!(
+        "- [{}] `{}` — {}",
+        f.severity,
+        strip(&f.file_path),
+        strip(&f.description)
+    )
+}
+
+#[cfg(test)]
+mod baseline_cmd_tests {
+    use super::{BaselineAction, cmd_baseline, new_finding_line};
+    use advisor::Finding;
+    use std::process::ExitCode;
+
+    fn finding(file_path: &str, description: &str) -> Finding {
+        Finding {
+            file_path: file_path.into(),
+            severity: "HIGH".into(),
+            description: description.into(),
+            evidence: String::new(),
+            fix: String::new(),
+            rule_id: None,
+            expected_vs_actual: String::new(),
+        }
+    }
+
+    #[test]
+    fn diff_lines_strip_terminal_escapes_from_untrusted_findings() {
+        let line = new_finding_line(&finding("a\x1b[2J.py", "bad \x1b]0;t\x07thing"));
+        assert_eq!(line, "- [HIGH] `a.py` — bad thing");
+    }
+
+    fn diff(dir: &std::path::Path, from: &str, baseline: &std::path::Path) -> ExitCode {
+        let input = dir.join("in.json");
+        std::fs::write(&input, from).unwrap();
+        cmd_baseline(BaselineAction::Diff {
+            target: dir.to_string_lossy().into_owned(),
+            from_file: Some(input.to_string_lossy().into_owned()),
+            baseline_path: Some(baseline.to_string_lossy().into_owned()),
+            json: true,
+        })
+    }
+
+    #[test]
+    fn diff_refuses_unreadable_input_and_unreadable_baseline() {
+        let dir = std::env::temp_dir().join(format!("advisor_baseline_cmd_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let baseline = dir.join("baseline.jsonl");
+        advisor::baseline::write_baseline(
+            &baseline,
+            &advisor::baseline::findings_to_entries(&[finding("a.py:1", "d")]),
+        )
+        .unwrap();
+        // Garbage input used to print `new: []` and report every entry fixed, exit 0.
+        for garbage in [
+            "",
+            "{",
+            "{}",
+            "{\"file_path\":\"a.py\",\"severity\":\"HIGH\",\"description\":\"d\"}",
+        ] {
+            assert_eq!(
+                diff(&dir, garbage, &baseline),
+                ExitCode::from(2),
+                "{garbage:?}"
+            );
+        }
+        assert_eq!(diff(&dir, "[]", &baseline), ExitCode::SUCCESS);
+        // An unreadable (non-UTF-8) baseline is not an empty baseline.
+        let bad = dir.join("bad.jsonl");
+        std::fs::write(&bad, b"\xff\xfe").unwrap();
+        assert_eq!(diff(&dir, "[]", &bad), ExitCode::from(2));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1854,8 +2082,8 @@ fn fail_on_exit(threshold: &str, findings: &[Finding]) -> Option<u8> {
     }
 }
 
-/// `advisor sarif-gate`: exit 0 (pass), 2 (unreadable SARIF) or 4 (tripped).
-/// Messages use the GitHub Actions `::error::` annotation format.
+/// `advisor sarif-gate`: exit 0 (pass), 2 (unreadable or non-SARIF input) or 4
+/// (tripped). Messages use the GitHub Actions `::error::` annotation format.
 fn cmd_sarif_gate(file: &str, fail_on: Option<String>) -> ExitCode {
     let threshold = fail_on
         .or_else(|| std::env::var("ADVISOR_FAIL_ON").ok())
@@ -1872,7 +2100,8 @@ fn cmd_sarif_gate(file: &str, fail_on: Option<String>) -> ExitCode {
         );
         return ExitCode::from(2);
     };
-    let doc = std::fs::read_to_string(file)
+    // Capped read: a hostile/huge file must not be pulled into memory whole.
+    let doc = advisor::fs::read_text_capped(Path::new(file), STDIN_LIMIT as u64)
         .map_err(|e| e.to_string())
         .and_then(|text| {
             serde_json::from_str::<serde_json::Value>(&text).map_err(|e| e.to_string())
@@ -1884,13 +2113,58 @@ fn cmd_sarif_gate(file: &str, fail_on: Option<String>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if advisor::sarif::sarif_gate_tripped(&doc, gate) {
-        outln!(
-            "::error::advisor fail-on={threshold} tripped: at least one finding at/above the threshold (see Code Scanning)"
-        );
-        return ExitCode::from(4);
+    match advisor::sarif::sarif_gate_tripped(&doc, gate) {
+        Ok(true) => {
+            outln!(
+                "::error::advisor fail-on={threshold} tripped: at least one finding at/above the threshold (see Code Scanning)"
+            );
+            ExitCode::from(4)
+        }
+        Ok(false) => ExitCode::SUCCESS,
+        Err(e) => {
+            outln!("::error::advisor fail-on: {file} is {e}");
+            ExitCode::from(2)
+        }
     }
-    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod sarif_gate_cmd_tests {
+    use super::cmd_sarif_gate;
+    use std::process::ExitCode;
+
+    #[test]
+    fn gate_exits_2_on_non_sarif_json_and_oversized_input() {
+        let dir = std::env::temp_dir().join(format!("advisor_gate_cmd_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("s.sarif");
+        let run = |body: &str| {
+            std::fs::write(&p, body).unwrap();
+            cmd_sarif_gate(p.to_str().unwrap(), Some("high".into()))
+        };
+        // Valid JSON that is not SARIF used to pass the gate (exit 0).
+        for not_sarif in ["{}", "[]", "{\"runs\":{}}"] {
+            assert_eq!(run(not_sarif), ExitCode::from(2), "{not_sarif}");
+        }
+        assert_eq!(run("{\"runs\":[]}"), ExitCode::SUCCESS);
+        // UNKNOWN severity trips every gate, as in `audit --fail-on`.
+        assert_eq!(
+            run(
+                r#"{"runs":[{"results":[{"properties":{"severity":"UNKNOWN"},"level":"warning"}]}]}"#
+            ),
+            ExitCode::from(4)
+        );
+        // Over the input cap: refused, not read whole.
+        std::fs::File::create(&p)
+            .unwrap()
+            .set_len((super::STDIN_LIMIT + 1) as u64)
+            .unwrap();
+        assert_eq!(
+            cmd_sarif_gate(p.to_str().unwrap(), Some("high".into())),
+            ExitCode::from(2)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Write a SARIF doc for `findings`. Mirrors `_write_sarif` (returns Some(exit)
@@ -1982,7 +2256,13 @@ fn cmd_audit(args: AuditArgs) -> ExitCode {
             eprintln!("✗ --baseline path not found: {bp}");
             return ExitCode::from(2);
         }
-        let baseline = read_baseline(bpath);
+        let baseline = match read_baseline(bpath) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("✗ {e}");
+                return ExitCode::from(2);
+            }
+        };
         let (kept, _) = filter_against_baseline(&report.findings_in_batch, &baseline);
         report.findings_in_batch = kept;
     }
@@ -3542,26 +3822,5 @@ mod tests {
         );
 
         assert_eq!(rc, ExitCode::FAILURE);
-    }
-}
-
-#[cfg(test)]
-mod explicit_empty_tests {
-    use super::is_explicit_empty_findings;
-
-    #[test]
-    fn only_a_well_formed_empty_list_counts_as_a_clean_run() {
-        assert!(is_explicit_empty_findings(Some("[]")));
-        assert!(is_explicit_empty_findings(Some(" {\"findings\": []} \n")));
-        assert!(is_explicit_empty_findings(Some(
-            "{\"findings_in_batch\": []}"
-        )));
-        assert!(!is_explicit_empty_findings(None));
-        assert!(!is_explicit_empty_findings(Some("")));
-        assert!(!is_explicit_empty_findings(Some("\n")));
-        assert!(!is_explicit_empty_findings(Some("not json {{")));
-        assert!(!is_explicit_empty_findings(Some(
-            "{\"file_path\": \"a.py\"}"
-        )));
     }
 }
