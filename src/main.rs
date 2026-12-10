@@ -3084,14 +3084,32 @@ fn cmd_version(json: bool) -> ExitCode {
 // ── live ─────────────────────────────────────────────────────────────────────
 
 /// A string field of a live event for terminal output. `events.jsonl` is
-/// repo-controlled, so terminal escape sequences are stripped.
+/// repo-controlled, so each field is sanitized on its own before the fields
+/// are joined (an escape sequence split across fields must not reassemble).
 fn live_event_text_field(ev: &serde_json::Value, key: &str, default: &str) -> String {
-    advisor::style::strip_ansi(ev.get(key).and_then(|v| v.as_str()).unwrap_or(default))
+    advisor::history::sanitize_terminal(ev.get(key).and_then(|v| v.as_str()).unwrap_or(default))
+}
+
+/// One `advisor live tail` text line.
+fn format_live_event_line(ev: &serde_json::Value) -> String {
+    let ts = live_event_text_field(ev, "ts", "");
+    let kind = live_event_text_field(ev, "kind", "event");
+    let data_payload = ev.get("data").cloned().unwrap_or(serde_json::json!({}));
+    let data_str = if data_payload
+        .as_object()
+        .map(|o| !o.is_empty())
+        .unwrap_or(false)
+    {
+        serde_json::to_string(&data_payload).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    format!("{ts} {kind} {data_str}").trim_end().to_string()
 }
 
 #[cfg(test)]
 mod live_text_field_tests {
-    use super::live_event_text_field;
+    use super::format_live_event_line;
 
     #[test]
     fn kind_and_ts_lose_terminal_escapes() {
@@ -3099,9 +3117,27 @@ mod live_text_field_tests {
             "ts": "\u{1b}[31m2026-01-01T00:00:00Z",
             "kind": "\u{1b}]52;c;ZXZpbA==\u{7}run_start"
         });
-        assert_eq!(live_event_text_field(&ev, "ts", ""), "2026-01-01T00:00:00Z");
-        assert_eq!(live_event_text_field(&ev, "kind", "event"), "run_start");
-        assert_eq!(live_event_text_field(&ev, "nope", "event"), "event");
+        assert_eq!(
+            format_live_event_line(&ev),
+            "2026-01-01T00:00:00Z run_start"
+        );
+        let ev = serde_json::json!({"ts": "t"});
+        assert_eq!(format_live_event_line(&ev), "t event");
+    }
+
+    #[test]
+    fn nested_and_split_escapes_do_not_survive() {
+        // (a) nested: inner CSI removal must not leave a complete OSC 52.
+        let nested = serde_json::json!({"ts": "t", "kind": "\u{1b}]52;c;ZXZpbA==\u{1b}[m\u{7}"});
+        // (b) split across fields: OSC opener in ts, terminator in kind.
+        let split = serde_json::json!({"ts": "\u{1b}]52;c;ZXZpbA==", "kind": "\u{7}"});
+        for ev in [nested, split] {
+            let line = format_live_event_line(&ev);
+            assert!(
+                !line.contains('\u{1b}') && !line.contains('\u{7}'),
+                "{line:?}"
+            );
+        }
     }
 }
 
@@ -3215,26 +3251,20 @@ fn cmd_live(action: LiveAction) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             for ev in &events {
-                let ts = live_event_text_field(ev, "ts", "");
-                let kind = live_event_text_field(ev, "kind", "event");
-                let data_payload = ev.get("data").cloned().unwrap_or(serde_json::json!({}));
-                let data_str = if data_payload
-                    .as_object()
-                    .map(|o| !o.is_empty())
-                    .unwrap_or(false)
-                {
-                    serde_json::to_string(&data_payload).unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let line = format!("{ts} {kind} {data_str}");
-                outln!("{}", line.trim_end());
+                outln!("{}", format_live_event_line(ev));
             }
             ExitCode::SUCCESS
         }
         LiveAction::Clear { target, quiet } => {
             let target = PathBuf::from(&target);
             let path = live_events_path(&target);
+            // A planted `.advisor` symlink must not let us delete files in its target.
+            if let Err(e) =
+                advisor::fs::reject_symlinked_state_dir(&advisor::live::live_dir(&target))
+            {
+                eprintln!("advisor live clear failed: {e}");
+                return ExitCode::FAILURE;
+            }
             if path.exists() {
                 match std::fs::remove_file(&path) {
                     Ok(()) => {
@@ -3252,6 +3282,30 @@ fn cmd_live(action: LiveAction) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod live_clear_symlink_tests {
+    use super::*;
+
+    #[test]
+    fn clear_refuses_a_symlinked_advisor_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(outside.join("live")).unwrap();
+        let victim = outside.join("live").join("events.jsonl");
+        std::fs::write(&victim, "{}\n").unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join(".advisor")).unwrap();
+
+        let rc = cmd_live(LiveAction::Clear {
+            target: repo.to_str().unwrap().to_string(),
+            quiet: true,
+        });
+        assert_eq!(rc, ExitCode::FAILURE);
+        assert!(victim.exists());
     }
 }
 

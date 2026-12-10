@@ -145,8 +145,11 @@ fn append_locked(
     crate::fs::lock_exclusive(&f)?;
     let write_result = (|| -> std::io::Result<usize> {
         let fresh: Vec<&HistoryEntry> = if dedup {
-            // File order, not timestamp order: a backdated entry is still "recent".
-            let mut seen: HashSet<_> = parse_entries(&read_tail_text(&path)?)
+            // Read through the locked handle (a second handle hits LockFileEx on
+            // Windows). File order, not timestamp order: a backdated entry is
+            // still "recent".
+            let tail = crate::fs::read_tail_from_file(&mut f, crate::fs::MAX_ADVISOR_FILE_BYTES)?;
+            let mut seen: HashSet<_> = parse_entries(&tail_text(tail))
                 .iter()
                 .rev()
                 .take(DEDUP_WINDOW)
@@ -185,19 +188,24 @@ fn append_locked(
     Ok((path, write_result?))
 }
 
-/// Last `MAX_ADVISOR_FILE_BYTES` of the file as text, minus a partial first
-/// line when the file was longer than that.
-fn read_tail_text(history_file: &Path) -> std::io::Result<String> {
-    let bytes = crate::fs::read_tail_bytes(history_file, crate::fs::MAX_ADVISOR_FILE_BYTES)?;
+/// A tail chunk as text, minus its partial first line when the file was
+/// longer than the chunk (`truncated` from the same read).
+fn tail_text((bytes, truncated): (Vec<u8>, bool)) -> String {
     let s = String::from_utf8_lossy(&bytes);
-    let was_tail_chunk = history_file
-        .metadata()
-        .map(|m| m.len() > crate::fs::MAX_ADVISOR_FILE_BYTES)
-        .unwrap_or(false);
-    Ok(match s.find('\n') {
-        Some(idx) if was_tail_chunk => s[idx + 1..].to_string(),
+    match s.find('\n') {
+        Some(idx) if truncated => s[idx + 1..].to_string(),
         _ => s.into_owned(),
-    })
+    }
+}
+
+/// Text that is safe to print to a terminal: ANSI CSI/OSC sequences removed,
+/// then every remaining control character except `\n` and `\t` dropped, so a
+/// nested or split escape sequence cannot survive the single regex pass.
+pub fn sanitize_terminal(text: &str) -> String {
+    strip_ansi(text)
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .collect()
 }
 
 /// Read the last `limit` entries newest-first. Mirrors `load_recent_findings`
@@ -207,8 +215,8 @@ pub fn load_recent_findings(history_file: &Path, limit: usize) -> Vec<HistoryEnt
     if limit == 0 || !history_file.exists() {
         return Vec::new();
     }
-    let text = match read_tail_text(history_file) {
-        Ok(t) => t,
+    let text = match crate::fs::read_tail(history_file, crate::fs::MAX_ADVISOR_FILE_BYTES) {
+        Ok(t) => tail_text(t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(e) => {
             eprintln!("warning: history unreadable: {e}");
@@ -546,10 +554,10 @@ pub fn format_history_block(entries: &[HistoryEntry]) -> String {
             String::new()
         };
         lines.push(format!("### File{count_note}"));
-        lines.push(fence(&strip_ansi(&display[key]), ""));
+        lines.push(fence(&sanitize_terminal(&display[key]), ""));
         for e in file_entries {
             lines.push(format!("- [{}] ({}):", e.severity, e.status));
-            lines.push(fence(&strip_ansi(&e.description), ""));
+            lines.push(fence(&sanitize_terminal(&e.description), ""));
         }
         lines.push(String::new());
     }
@@ -861,6 +869,20 @@ mod tests {
         let block = format_history_block(&[e]);
         assert!(!block.contains('\x1b'), "{block:?}");
         assert!(block.contains("bad  text") && block.contains("a.rs"));
+
+        // (a) nested: removing the inner CSI must not leave a complete OSC 52.
+        let nested = mk_entry("2026-01-01T00:00:00Z", "\x1b]52;c;ZXZpbA==\x1b[m\x07");
+        // (b) split across fields: OSC opener in the path, BEL in the description.
+        let mut split = mk_entry("2026-01-01T00:00:00Z", "\x07");
+        split.file_path = "\x1b]52;c;ZXZpbA==".into();
+        for e in [nested, split] {
+            let block = format_history_block(&[e]);
+            assert!(
+                !block.contains('\x1b') && !block.contains('\x07'),
+                "{block:?}"
+            );
+        }
+        assert_eq!(sanitize_terminal("a\tb\nc\rd\u{9b}e"), "a\tb\ncde");
     }
 
     #[test]

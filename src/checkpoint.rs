@@ -8,7 +8,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
 
-use crate::fs::{MAX_ADVISOR_FILE_BYTES, ReadCappedError, read_text_capped};
+use crate::fs::{MAX_ADVISOR_FILE_BYTES, ReadCappedError, read_state_text_capped};
 
 pub const CHECKPOINT_SCHEMA_VERSION: &str = "1.0";
 const CHECKPOINT_PREFIX: &str = "run-";
@@ -78,7 +78,7 @@ fn as_str(v: Option<&Value>) -> Option<String> {
 /// malformed → `Err`, non-list tasks/batches → `Err`).
 pub fn load_checkpoint(target: &Path, run_id: &str) -> Result<Checkpoint, String> {
     let path = checkpoint_path(target, run_id)?;
-    let text = match read_text_capped(&path, MAX_ADVISOR_FILE_BYTES) {
+    let text = match read_state_text_capped(&path, MAX_ADVISOR_FILE_BYTES) {
         Ok(t) => t,
         Err(ReadCappedError::NotFound) => {
             return Err(format!("no checkpoint at {}", path.display()));

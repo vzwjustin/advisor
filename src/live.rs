@@ -177,14 +177,10 @@ pub fn load_recent_events(target: &Path, since: Option<i64>, limit: usize) -> Ve
     }
     // Bounded tail read (same as history.rs): a planted multi-GB file must not
     // be buffered line by line.
-    let bytes = match crate::fs::read_tail_bytes(&path, crate::fs::MAX_ADVISOR_FILE_BYTES) {
-        Ok(b) => b,
+    let (bytes, truncated) = match crate::fs::read_tail(&path, crate::fs::MAX_ADVISOR_FILE_BYTES) {
+        Ok(t) => t,
         Err(_) => return vec![],
     };
-    let truncated = path
-        .metadata()
-        .map(|m| m.len() > crate::fs::MAX_ADVISOR_FILE_BYTES)
-        .unwrap_or(false);
     let mut body: &[u8] = &bytes;
     // Drop the partial first line of a truncated tail chunk.
     if truncated && let Some(idx) = body.iter().position(|&b| b == b'\n') {

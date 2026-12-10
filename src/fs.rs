@@ -133,16 +133,38 @@ impl std::fmt::Display for ReadCappedError {
 
 /// Read a text file with a hard byte cap (measured in bytes, not chars).
 /// Strips a leading UTF-8 BOM (`utf-8-sig`). Mirrors `_fs.read_text_capped`.
+/// Follows symlinks (paths may be user-supplied) but reads only a regular
+/// file: a FIFO or device is refused without blocking.
 pub fn read_text_capped(path: &std::path::Path, max_bytes: u64) -> Result<String, ReadCappedError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    nonblock(&mut opts);
+    read_capped(opts.open(path), path, max_bytes)
+}
+
+/// [`read_text_capped`] for repo-controlled `.advisor` state files: also
+/// refuses a symlink at the file itself or a symlinked `.advisor` directory.
+pub fn read_state_text_capped(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<String, ReadCappedError> {
+    read_capped(open_read_nofollow(path), path, max_bytes)
+}
+
+fn read_capped(
+    opened: std::io::Result<std::fs::File>,
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<String, ReadCappedError> {
     use std::io::Read as _;
-    // Repo-controlled state files: never follow a symlink or open a FIFO/device.
-    let file = match open_read_nofollow(path) {
+    let file = match opened {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(ReadCappedError::NotFound);
         }
         Err(e) => return Err(ReadCappedError::Io(e)),
     };
+    require_regular_file(&file, path).map_err(ReadCappedError::Io)?;
     let mut bytes = Vec::new();
     file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
@@ -257,6 +279,18 @@ fn nofollow(opts: &mut std::fs::OpenOptions) {
         use std::os::unix::fs::OpenOptionsExt;
         // O_NONBLOCK: opening a planted FIFO must fail the regular-file check, not hang.
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = opts;
+    }
+}
+
+fn nonblock(opts: &mut std::fs::OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
     }
     #[cfg(not(unix))]
     {
@@ -514,17 +548,32 @@ fn infer_count_extensions(
 
 /// Read up to `max_bytes` from the end of a file (for bounded JSONL tail scans).
 pub fn read_tail_bytes(path: &std::path::Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    read_tail(path, max_bytes).map(|(buf, _)| buf)
+}
+
+/// [`read_tail_bytes`] plus whether the file was longer than `max_bytes`
+/// (so the first line of the chunk may be partial).
+pub fn read_tail(path: &std::path::Path, max_bytes: u64) -> std::io::Result<(Vec<u8>, bool)> {
+    read_tail_from_file(&mut open_read_nofollow(path)?, max_bytes)
+}
+
+/// Tail read through an already-open handle (e.g. one holding the append lock;
+/// a second handle would hit the lock on Windows). Size and truncation come
+/// from this handle, so a concurrent append cannot skew them.
+pub fn read_tail_from_file(
+    file: &mut std::fs::File,
+    max_bytes: u64,
+) -> std::io::Result<(Vec<u8>, bool)> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = open_read_nofollow(path)?;
     let size = file.metadata()?.len();
     if size == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let chunk = size.min(max_bytes);
-    file.seek(SeekFrom::End(-(chunk as i64)))?;
+    file.seek(SeekFrom::Start(size - chunk))?;
     let mut buf = vec![0u8; chunk as usize];
     file.read_exact(&mut buf)?;
-    Ok(buf)
+    Ok((buf, size > max_bytes))
 }
 
 #[cfg(test)]
@@ -777,7 +826,45 @@ mod symlink_tests {
     }
 
     #[test]
-    fn read_text_capped_refuses_symlink_and_fifo() {
+    fn read_text_capped_follows_symlinks_but_refuses_non_regular_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("baseline.jsonl");
+        std::fs::write(&real, "data\n").unwrap();
+        let link = tmp.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // User-supplied paths (--baseline, --pricing) may be symlinks.
+        assert_eq!(read_text_capped(&link, 1024).unwrap(), "data\n");
+        assert!(matches!(
+            read_text_capped(&tmp.path().join("nope"), 1024),
+            Err(ReadCappedError::NotFound)
+        ));
+
+        let zero = tmp.path().join("zero");
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        assert!(matches!(
+            read_text_capped(&zero, 1024),
+            Err(ReadCappedError::Io(_))
+        ));
+
+        // A FIFO must be refused promptly, not block waiting for a writer.
+        let fifo = tmp.path().join("fifo.jsonl");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send((
+                read_text_capped(&fifo, 1024).is_err(),
+                read_state_text_capped(&fifo, 1024).is_err(),
+            ));
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok((true, true))
+        );
+    }
+
+    #[test]
+    fn read_state_text_capped_refuses_symlinks() {
         let tmp = tempfile::tempdir().unwrap();
         let adv = tmp.path().join(".advisor");
         std::fs::create_dir_all(&adv).unwrap();
@@ -786,27 +873,35 @@ mod symlink_tests {
         let link = adv.join("suppressions.jsonl");
         std::os::unix::fs::symlink(&secret, &link).unwrap();
         assert!(matches!(
-            read_text_capped(&link, 1024),
+            read_state_text_capped(&link, 1024),
             Err(ReadCappedError::Io(_))
         ));
-        let missing = adv.join("nope.jsonl");
+        std::fs::write(adv.join("ok.jsonl"), "ok").unwrap();
+        assert_eq!(
+            read_state_text_capped(&adv.join("ok.jsonl"), 1024).unwrap(),
+            "ok"
+        );
         assert!(matches!(
-            read_text_capped(&missing, 1024),
+            read_state_text_capped(&adv.join("nope.jsonl"), 1024),
             Err(ReadCappedError::NotFound)
         ));
 
-        // A planted FIFO must be refused promptly, not block waiting for a writer.
-        let fifo = adv.join("fifo.jsonl");
-        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(read_text_capped(&fifo, 1024).is_err());
-        });
-        assert_eq!(
-            rx.recv_timeout(std::time::Duration::from_secs(10)),
-            Ok(true)
-        );
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("run-a.json"), "{}").unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::os::unix::fs::symlink(&other, repo.join(".advisor")).unwrap();
+        assert!(read_state_text_capped(&repo.join(".advisor").join("run-a.json"), 1024).is_err());
+    }
+
+    #[test]
+    fn read_tail_reports_truncation_from_the_same_handle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("t.jsonl");
+        std::fs::write(&p, "abcdef").unwrap();
+        assert_eq!(read_tail(&p, 4).unwrap(), (b"cdef".to_vec(), true));
+        assert_eq!(read_tail(&p, 6).unwrap(), (b"abcdef".to_vec(), false));
     }
 
     #[test]
