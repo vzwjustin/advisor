@@ -36,20 +36,40 @@ There is no server component. The security surface is therefore:
 
 ### Files we write
 
-Both paths are written via `atomic_write` in `src/install.rs`, which:
+Every installer write (`CLAUDE.md`, the `SKILL.md` files, the update-check
+cache) goes through `atomic_write` in `src/install.rs`, which:
 
-1. **Rejects symlink targets outright.** A rename does not follow the
+1. **Rejects a symlink at the target.** A rename does not follow the
    final path component, but a pre-read of a symlinked `CLAUDE.md` could
    have fed us the attacker's content and allowed us to "update" it in
    place. Easier defense: refuse.
-2. **Writes a temp file in the same directory, then renames it** over the
-   target, so a reader never sees a partial file.
+2. **Creates the temp file with `O_CREAT | O_EXCL | O_NOFOLLOW`** in the
+   target's directory, so a file or symlink planted at the temp name makes
+   the write fail instead of redirecting it.
+3. **fsyncs the temp file, sets it to `0644`, then renames it** over the
+   target. A reader never sees a partial file, and the mode is set with
+   fchmod, so a restrictive or permissive umask does not change it.
+   Failed writes remove the temp file. The directory is fsynced after the
+   rename (best effort).
 
-Files are created with the process umask (typically `0644`).
+Default install paths (no explicit `--path`) also go through a **`$HOME`
+containment guard**:
+
+- Symlinked parent directories are resolved, and the write is refused if
+  the real location is outside `$HOME`. A dotfiles manager that links
+  `~/.claude` to `~/dotfiles/claude` still works; `~/.claude` linked to
+  `/etc` or another user's directory does not.
+- At write time, a symlink anywhere in the resolved path's parent chain is
+  refused. That catches a directory swapped for a symlink between the
+  resolve and the write.
+
+Explicit `--path` targets are written as given, apart from the checks in
+the numbered list above.
 
 This blocks the common shared-host attack: a writable `~/.claude` whose
 `CLAUDE.md` or `SKILL.md` is a symlink to a sensitive file elsewhere
-(`.bashrc`, `id_rsa`, etc.) cannot be used to redirect our write.
+(`.bashrc`, `id_rsa`, etc.), or a `~/.claude` directory linked outside your
+home, cannot be used to redirect our write.
 
 ### Prompt injection
 
@@ -103,6 +123,10 @@ Baselines (`.advisor/baseline.jsonl`) apply the same JSON-only posture.
 
 Entries before 0.8 describe the earlier Python implementation.
 
+- **Unreleased** — Rust installer brought back to the Python-era protections:
+  `O_EXCL | O_NOFOLLOW` temp files, fixed `0644` mode, `$HOME`
+  containment for default install paths, and a symlinked-parent check
+  at write time.
 - **0.5.0** — SARIF paths outside `target_dir` rejected with
   `ValueError` (no attacker-path leak into Code Scanning artifacts);
   suppressions enforced at load time (reason + expiry required for >
