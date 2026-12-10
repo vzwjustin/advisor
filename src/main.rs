@@ -634,7 +634,7 @@ fn main() -> ExitCode {
             skill_path,
             json,
             quiet,
-        } => cmd_uninstall(path, skill_path, json, quiet),
+        } => cmd_uninstall(path, skill_path, None, json, quiet),
         Command::Status {
             path,
             skill_path,
@@ -2306,9 +2306,14 @@ fn read_confirmation(reader: &mut impl std::io::BufRead) -> Option<bool> {
     }
 }
 
-/// Process exit code; a process killed by a signal has none, which is a failure.
+/// Process exit code as a `u8`. Any failure maps to at least 1: a process killed
+/// by a signal has no code, and a code like 256 would truncate to 0.
 fn status_exit_code(status: &std::process::ExitStatus) -> u8 {
-    status.code().unwrap_or(1) as u8
+    if status.success() {
+        0
+    } else {
+        (status.code().unwrap_or(1) as u8).max(1)
+    }
 }
 
 #[cfg(test)]
@@ -2953,6 +2958,7 @@ fn cmd_install(
 fn cmd_uninstall(
     path: Option<String>,
     skill_path: Option<String>,
+    codex_skill_path: Option<&std::path::Path>,
     json: bool,
     quiet: bool,
 ) -> ExitCode {
@@ -2963,16 +2969,12 @@ fn cmd_uninstall(
     let nudge_result = uninstall_nudge(nudge_path);
     let skill_result = uninstall_skill(sp);
     let update_result = uninstall_update_skill(Some(&up));
-    // The Codex skill lives at a fixed default path, so only touch it when the
-    // skill location is the default too: an explicit `--skill-path` means a
-    // custom (or test) layout that must not reach into the real `$HOME`.
-    let codex_result = sp
-        .is_none()
-        .then(|| advisor::install::uninstall_codex_skill(None));
+    // `None` is the default Codex skill path, the one `install` writes.
+    let codex_result = advisor::install::uninstall_codex_skill(codex_skill_path);
     let failed = nudge_result.is_err()
         || skill_result.is_err()
         || update_result.is_err()
-        || codex_result.as_ref().is_some_and(Result::is_err);
+        || codex_result.is_err();
 
     if json {
         let to_json = |res: &Result<advisor::install::InstallResult, std::io::Error>| match res {
@@ -2982,15 +2984,13 @@ fn cmd_uninstall(
             }),
             Err(e) => serde_json::json!({ "error": e.to_string() }),
         };
-        let mut payload = serde_json::json!({
+        let payload = serde_json::json!({
             "schema_version": "1.0",
             "nudge": to_json(&nudge_result),
             "skill": to_json(&skill_result),
             "update_skill": to_json(&update_result),
+            "codex_skill": to_json(&codex_result),
         });
-        if let Some(ref r) = codex_result {
-            payload["codex_skill"] = to_json(r);
-        }
         outln!(
             "{}",
             ensure_ascii(&serde_json::to_string_pretty(&payload).unwrap_or_default())
@@ -3014,13 +3014,36 @@ fn cmd_uninstall(
     emit("nudge (CLAUDE.md)", &nudge_result);
     emit("skill (SKILL.md)", &skill_result);
     emit("update-skill", &update_result);
-    if let Some(ref r) = codex_result {
-        emit("codex-skill", r);
-    }
+    emit("codex-skill", &codex_result);
     if failed {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod uninstall_codex_tests {
+    use super::*;
+
+    #[test]
+    fn uninstall_removes_the_codex_skill() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let s = |p: &str| Some(tmp.path().join(p).to_string_lossy().to_string());
+        let codex = tmp.path().join(".agents/skills/advisor/SKILL.md");
+        std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+        std::fs::write(&codex, "skill").unwrap();
+
+        let rc = cmd_uninstall(
+            s("CLAUDE.md"),
+            s("skills/advisor/SKILL.md"),
+            Some(&codex),
+            false,
+            true,
+        );
+
+        assert_eq!(rc, ExitCode::SUCCESS);
+        assert!(!codex.exists());
     }
 }
 
@@ -3779,6 +3802,7 @@ mod tests {
         let rc = cmd_uninstall(
             Some(not_dir.join("CLAUDE.md").to_string_lossy().to_string()),
             Some(not_dir.join("SKILL.md").to_string_lossy().to_string()),
+            Some(&tmp.path().join("codex").join("SKILL.md")),
             true,
             true,
         );

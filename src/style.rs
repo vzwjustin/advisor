@@ -63,7 +63,7 @@ pub fn writeln_stdout(text: &str) -> StdoutWrite {
 // (`ESC c`, `ESC ( 0`, ...).
 static ANSI_STRIP_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:\x1b\[|\x{9b})[0-?]*[ -/]*[@-~]|(?:\x1b[\]PX^_]|[\x{90}\x{98}\x{9d}\x{9e}\x{9f}])[^\x07\x1b\x{9c}]*(?:\x07|\x{9c}|\x1b\\)|\x1b[ -/]*[0-~]",
+        r"(?:\x1b\[|\x{9b})[0-?]*[ -/]*[@-~]|(?:\x1b[\]PX^_]|[\x{90}\x{98}\x{9d}\x{9e}\x{9f}])[^\x07\x1b\x{80}-\x{9f}]*(?:\x07|\x{9c}|\x1b\\)|\x1b[ -/]*[0-~]",
     )
     .expect("ANSI strip regex is a valid compile-time constant")
 });
@@ -128,6 +128,32 @@ mod tests {
             assert_eq!(got, want, "input {input:?}");
             assert!(!got.contains('\x1b'), "ESC left in {input:?}");
         }
+    }
+
+    #[test]
+    fn repeated_8bit_introducers_are_linear() {
+        // An 8-bit OSC body used to run on past later C1 introducers, so each
+        // match attempt scanned to the end of the input: quadratic.
+        let input = "\u{9d}\u{9b}m".repeat(100_000); // 500 KB
+        let start = std::time::Instant::now();
+        let out = strip_ansi(&input);
+        let took = start.elapsed();
+        assert_eq!(out, "");
+        assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
+    }
+
+    #[test]
+    fn mojibake_curly_quotes_do_not_eat_text() {
+        // “a” middle “b” decoded as Latin-1: each quote leaves `â` U+0080 U+009C/D.
+        // The U+009D of a closing quote must not start an OSC that runs to the
+        // next opening quote's U+009C and swallows the text between them.
+        let q = |c: char| format!("\u{e2}\u{80}{c}");
+        let (open, close) = (q('\u{9c}'), q('\u{9d}'));
+        let input = format!("{open}a{close} middle text {open}b{close}");
+        assert_eq!(
+            strip_ansi(&input),
+            "\u{e2}a\u{e2} middle text \u{e2}b\u{e2}"
+        );
     }
 
     #[test]

@@ -224,8 +224,8 @@ fn read_text_capped(path: &Path, max_bytes: usize) -> Result<String, std::io::Er
 /// Like [`read_text_capped`], but refuses a file that is not valid UTF-8
 /// instead of replacing the bad bytes: this is the user's own `CLAUDE.md`, and
 /// rewriting it must not silently corrupt it. Returns the text with line
-/// endings normalised to `\n`, and whether the file used `\r\n` (so the caller
-/// can write it back that way).
+/// endings normalised to `\n`, and whether every line ended in `\r\n` (so the
+/// caller can write it back that way).
 fn read_text_strict(path: &Path, max_bytes: usize) -> Result<(String, bool), std::io::Error> {
     let data = std::fs::read(path)?;
     if data.len() > max_bytes {
@@ -243,7 +243,8 @@ fn read_text_strict(path: &Path, max_bytes: usize) -> Result<(String, bool), std
             ),
         )
     })?;
-    let crlf = s.contains("\r\n");
+    // Only a file whose every newline is CRLF is written back as CRLF.
+    let crlf = s.contains("\r\n") && !s.replace("\r\n", "").contains('\n');
     Ok((s.replace("\r\n", "\n").replace('\r', "\n"), crlf))
 }
 
@@ -484,7 +485,7 @@ fn check_marker_pairing(text: &str, path: &Path) -> Result<(), std::io::Error> {
     Err(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
         format!(
-            "{} has an advisor start marker with no end marker, or an end marker with no start marker; remove the stray `{START_MARKER}` / `{END_MARKER}` line (and any old advisor text beside it) by hand, then run `advisor install` again",
+            "{} has an advisor start marker with no end marker, or an end marker with no start marker; remove the stray `{START_MARKER}` / `{END_MARKER}` line (and any old advisor text beside it) by hand, then re-run the command",
             path.display()
         ),
     ))
@@ -1577,6 +1578,13 @@ mod claude_md_safety_tests {
         std::fs::write(&p, "line one\n").unwrap();
         install(Some(&p), "body").unwrap();
         assert!(!std::fs::read_to_string(&p).unwrap().contains('\r'));
+
+        // Mostly-LF file with one pasted CRLF line: not converted to CRLF.
+        std::fs::write(&p, "a\nb\r\nc\nd\n").unwrap();
+        install(Some(&p), "body").unwrap();
+        let out = std::fs::read_to_string(&p).unwrap();
+        assert!(out.starts_with("a\nb\nc\nd\n"), "{out:?}");
+        assert!(!out.contains('\r'), "{out:?}");
     }
 
     #[cfg(unix)]
@@ -1680,8 +1688,9 @@ mod claude_md_safety_tests {
             "{body:?}"
         );
 
-        // The bundled changelog is advisor's own, embedded: it has this release.
-        let notes = load_release_notes(env!("CARGO_PKG_VERSION"));
+        // The bundled changelog is advisor's own, embedded: it has the first
+        // release (fixed, so a version bump ahead of its notes cannot fail this).
+        let notes = load_release_notes("0.1.0");
         assert!(notes.is_some_and(|n| !n.is_empty()));
     }
 
