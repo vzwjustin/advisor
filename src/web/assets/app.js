@@ -334,8 +334,10 @@
     const csvRows = [headers.join(',')];
     findingsRaw.forEach((e) => {
       const row = headers.map((h) => {
-        const val = String(e[h] || '').replace(/"/g, '""');
-        return '"' + val + '"';
+        let val = String(e[h] || '');
+        // Spreadsheet formula injection: a leading = + - @ tab or CR makes Excel/Sheets evaluate the cell.
+        if (/^[=+\-@\t\r]/.test(val)) val = "'" + val;
+        return '"' + val.replace(/"/g, '""') + '"';
       });
       csvRows.push(row.join(','));
     });

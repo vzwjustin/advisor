@@ -46,8 +46,9 @@ pub fn build_explorer_prompt(
     EXPLORER_TEMPLATE
         .replace("{explorer_id}", &explorer_id.to_string())
         .replace("{team_name}", &sanitize_inline(&config.team_name))
-        .replace("{files_block}", &files_block)
         .replace("{token_economy}", super::TOKEN_ECONOMY)
+        // Last, so repo-controlled file names are never rescanned for placeholders.
+        .replace("{files_block}", &files_block)
 }
 
 /// Agent specs for the initial explorer pool (Haiku, read-only).
@@ -96,5 +97,15 @@ mod token_economy_tests {
         let report = p.find("Structure your final report as:").unwrap();
         assert!(eco < report);
         assert!(!p.contains("{token_economy}"));
+    }
+
+    #[test]
+    fn hostile_filename_placeholder_is_not_expanded() {
+        let mut i = TeamConfigInput::new("/repo");
+        i.warn_unknown_model = false;
+        let files = vec!["src/{token_economy}.rs".to_string()];
+        let p = build_explorer_prompt(&default_team_config(i), &files, &HashMap::new(), 1);
+        assert!(p.contains("- `src/{token_economy}.rs`"));
+        assert_eq!(p.matches("## Token economy").count(), 1);
     }
 }
